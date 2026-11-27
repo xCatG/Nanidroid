@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+"""Evaluate ghost persona extraction and dialogue generation against a local LM Studio server.
+
+Note: This is a standalone Python 3 stdlib port of `GhostPersonaExtractor` / `GhostPersonaProfile`
+for offline host evaluation without a JVM/Android build. Keep parser rules in sync with the Kotlin
+implementation under `app/src/main/kotlin/com/cattailsw/nanidroid/ai/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+DICTIONARY_BYTE_LIMIT = 2 * 1024 * 1024
+ALLOWED_DICT_EXTENSIONS = {".dic", ".txt", ".kis", ".aya", ".sat"}
+SKIPPED_FILENAMES = {
+    "descript.txt",
+    "install.txt",
+    "alias.txt",
+    "surfaces.txt",
+    "developer_options.txt",
+    "satori_conf.txt",
+    "yaya.txt",
+    "aya.txt",
+}
+SKIPPED_PREFIXES = ("readme", "updates", "thumbnail", "savedata")
+SKIPPED_SUBDIRS = {"profile", "var", "savedata"}
+BUILTIN_NON_DIALOGUE_KEYS = {"homeurl", "OnGhostChanging", "OnGhostChanged", "OnInstallFailure"}
+SURFACE_PATTERN = re.compile(r"^surface0*([0-9]+)\.png$", re.IGNORECASE)
+SAKURA_DIGIT_SURFACE = re.compile(r"\\s[0-9]")
+SAKURA_MARKERS = ("\\0", "\\1", "\\h", "\\u", "\\s[", "\\e")
+SATORI_HEADER_LINE = re.compile(r"^\s*[＊*]", re.MULTILINE)
+SATORI_SPEAKER_PREFIX = re.compile(r"^([01]?)：(.*)$")
+KAWARI_ENTRY = re.compile(r"^\s*(?:[A-Za-z0-9_.]+\s*)?[:=]\s*(.+)$")
+MACRO_PATTERN = re.compile(r"%[A-Za-z0-9_]+(?:\$[A-Za-z])?")
+UNRESOLVED_EXPANSION = re.compile(r"(\$\{|\$\(|%\()")
+WHITESPACE_PATTERN = re.compile(r"\s+")
+HAS_WORD_CHAR = re.compile(r"[\w]", re.UNICODE)
+ESCAPED_CHARS = {"\\", "%", "[", "]", ","}
+
+
+def sanitize_inline(value: str) -> str:
+    cleaned = re.sub(r"[\r\n]+", " ", value).replace("##", "")
+    return WHITESPACE_PATTERN.sub(" ", cleaned).strip()
+
+
+def format_surface_ranges(surfaces: Set[int]) -> str:
+    ordered = sorted(surfaces)
+    if not ordered:
+        return ""
+    ranges: List[str] = []
+    start = ordered[0]
+    prev = ordered[0]
+    for cur in ordered[1:]:
+        if cur == prev + 1:
+            prev = cur
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = cur
+            prev = cur
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ", ".join(ranges)
+
+
+@dataclass(frozen=True)
+class DialogueBeat:
+    speaker: str
+    text: str
+
+
+@dataclass(frozen=True)
+class DialogueSample:
+    beats: List[DialogueBeat]
+
+
+@dataclass(frozen=True)
+class GhostPersonaProfile:
+    ghost_name: str
+    sakura_name: str
+    kero_name: str
+    craftman: Optional[str]
+    available_surfaces: Set[int]
+    samples: List[DialogueSample]
+
+    def to_prompt_prefix(self, max_samples: int = 8, max_chars: int = 1800) -> str:
+        if max_chars <= 0:
+            return ""
+
+        safe_ghost = sanitize_inline(self.ghost_name)
+        safe_sakura = sanitize_inline(self.sakura_name)
+        safe_kero = sanitize_inline(self.kero_name)
+        safe_craftman = sanitize_inline(self.craftman) if self.craftman else ""
+
+        core_lines = [
+            "## Character Profile",
+            f"- Ghost: {safe_ghost}",
+            f'- Sakura (speaker "sakura"): {safe_sakura}',
+            f'- Kero (speaker "kero"): {safe_kero}',
+        ]
+        author_line = f"- Author: {safe_craftman}" if safe_craftman else None
+        surfaces_line = (
+            f"- Available surfaces: {format_surface_ranges(self.available_surfaces)}"
+            if self.available_surfaces
+            else None
+        )
+
+        rule_lines = [
+            "## Rules",
+            f"- Stay in character as {safe_sakura} (sakura) and {safe_kero} (kero).",
+            '- Use only speakers "sakura" or "kero" with short, natural dialogue beats.',
+        ]
+        if self.available_surfaces:
+            rule_lines.append(
+                "- Only reference available surface IDs; avoid inventing missing surfaces."
+            )
+        rule_lines.append("- Avoid repeating recent lines or generic assistant phrasing.")
+
+        variants = [
+            core_lines + [ln for ln in (author_line, surfaces_line) if ln],
+        ]
+        if surfaces_line:
+            variants.append(core_lines + [ln for ln in (author_line,) if ln])
+        variants.append(core_lines)
+
+        chosen_profile = "\n".join(core_lines)
+        chosen_rules = ""
+        for variant in variants:
+            p_text = "\n".join(variant)
+            r_text = "\n".join(rule_lines)
+            if len(p_text) + 2 + len(r_text) <= max_chars:
+                chosen_profile = p_text
+                chosen_rules = r_text
+                break
+
+        if not chosen_rules:
+            for keep in range(len(rule_lines), 1, -1):
+                r_text = "\n".join(rule_lines[:keep])
+                if len(chosen_profile) + 2 + len(r_text) <= max_chars:
+                    chosen_rules = r_text
+                    break
+
+        if not chosen_rules:
+            return chosen_profile[:max_chars].rstrip()
+
+        selected = self.samples[:max_samples] if max_samples > 0 else []
+        if not selected:
+            return f"{chosen_profile}\n\n{chosen_rules}"
+
+        examples_header = "## Speech Examples"
+        base_len = len(chosen_profile) + 2 + len(examples_header) + 2 + len(chosen_rules)
+        if base_len >= max_chars:
+            return f"{chosen_profile}\n\n{chosen_rules}"
+
+        remaining = max_chars - base_len
+        example_blocks: List[str] = []
+        for sample in selected:
+            idx = len(example_blocks) + 1
+            lines = []
+            for b_idx, beat in enumerate(sample.beats):
+                if b_idx == 0:
+                    lines.append(f"{idx}. {beat.speaker}: {beat.text}")
+                else:
+                    lines.append(f"   {beat.speaker}: {beat.text}")
+            block = "\n".join(lines)
+            needed = 1 + len(block)
+            if needed <= remaining:
+                example_blocks.append(block)
+                remaining -= needed
+
+        if example_blocks:
+            examples_section = "\n".join([examples_header, *example_blocks])
+            return f"{chosen_profile}\n\n{examples_section}\n\n{chosen_rules}"
+        return f"{chosen_profile}\n\n{chosen_rules}"
+
+
+def decode_descriptor(raw: bytes) -> Dict[str, str]:
+    has_bom = raw.startswith(codecs.BOM_UTF8)
+    data = raw[3:] if has_bom else raw
+    declared = None
+    first_line = data.split(b"\n", 1)[0].decode("latin-1", errors="ignore").strip("\r")
+    if first_line.lower().startswith("charset,"):
+        declared = first_line.split(",", 1)[1].strip()
+    encoding = declared or ("utf-8" if has_bom else "cp932")
+    try:
+        text = data.decode(encoding, errors="replace")
+    except LookupError:
+        text = data.decode("cp932", errors="replace")
+
+    fields: Dict[str, str] = {}
+    for line in text.splitlines():
+        if not line or line.startswith(";") or line.startswith("//"):
+            continue
+        if "," in line:
+            k, v = line.split(",", 1)
+            if k:
+                fields[k] = v
+    return fields
+
+
+def decode_dictionary_bytes(raw: bytes) -> str:
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw[3:].decode("utf-8", errors="replace")
+    head = raw[:512].decode("latin-1", errors="ignore")
+    for line in head.splitlines()[:5]:
+        cleaned = line.strip().lstrip("/#").strip()
+        if cleaned.lower().startswith("charset,"):
+            enc = cleaned.split(",", 1)[1].strip()
+            try:
+                return raw.decode(enc, errors="replace")
+            except LookupError:
+                pass
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return raw.decode("cp932", errors="replace")
+
+
+def contains_sakura_marker(text: str) -> bool:
+    return any(m in text for m in SAKURA_MARKERS) or bool(SAKURA_DIGIT_SURFACE.search(text))
+
+
+def extract_satori_scripts(content: str) -> List[str]:
+    scripts: List[str] = []
+    in_block = False
+    current_speaker = 0
+    buf: List[str] = []
+
+    def flush() -> None:
+        nonlocal current_speaker
+        built = "".join(buf).strip()
+        if built and (contains_sakura_marker(built) or "：" in built):
+            scripts.append(built)
+        buf.clear()
+        current_speaker = 0
+
+    for raw_line in content.splitlines():
+        trimmed = raw_line.strip()
+        if trimmed.startswith(("＃", "#", "//")):
+            continue
+        if trimmed.startswith("＊") or (trimmed.startswith("*") and not trimmed.startswith("*/")):
+            flush()
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if not trimmed:
+            if buf:
+                flush()
+            continue
+        if trimmed.startswith(("＄", "＠", "＞")):
+            continue
+        m = SATORI_SPEAKER_PREFIX.match(trimmed)
+        if m:
+            explicit, body = m.group(1), m.group(2).strip()
+            if explicit == "0":
+                next_speaker = 0
+            elif explicit == "1":
+                next_speaker = 1
+            else:
+                next_speaker = 0 if not buf else 1 - current_speaker
+            current_speaker = next_speaker
+            if body:
+                prefix = "\\0" if next_speaker == 0 else "\\1"
+                buf.append(f"{prefix}{body} ")
+        else:
+            if not buf and not contains_sakura_marker(trimmed):
+                buf.append("\\0")
+            buf.append(f"{trimmed} ")
+    flush()
+    return scripts
+
+
+def extract_yaya_scripts(content: str) -> List[str]:
+    scripts: List[str] = []
+    pending_group: List[str] = []
+    brace_depth = 0
+    i = 0
+    n = len(content)
+
+    def flush_group() -> None:
+        if pending_group:
+            joined = "".join(pending_group)
+            pending_group.clear()
+            if joined and contains_sakura_marker(joined):
+                scripts.append(joined)
+
+    while i < n:
+        c = content[i]
+        if c == "/" and i + 1 < n:
+            if content[i + 1] == "/":
+                i += 2
+                while i < n and content[i] != "\n":
+                    i += 1
+                continue
+            if content[i + 1] == "*":
+                i += 2
+                while i + 1 < n and not (content[i] == "*" and content[i + 1] == "/"):
+                    i += 1
+                i += 2
+                continue
+        if c == "{":
+            flush_group()
+            brace_depth += 1
+            i += 1
+            continue
+        if c == "}":
+            flush_group()
+            if brace_depth > 0:
+                brace_depth -= 1
+            i += 1
+            continue
+        if c == '"' or (c == "'" and (i == 0 or not content[i - 1].isalnum())):
+            quote = c
+            i += 1
+            lit: List[str] = []
+            closed = False
+            while i < n:
+                ch = content[i]
+                if ch == quote:
+                    closed = True
+                    i += 1
+                    break
+                if ch == "\\" and i + 1 < n and content[i + 1] == quote:
+                    lit.append(quote)
+                    i += 2
+                    continue
+                if ch in ("\n", "\r"):
+                    break
+                lit.append(ch)
+                i += 1
+            candidate = "".join(lit)
+            if closed and candidate:
+                if brace_depth > 0:
+                    pending_group.append(candidate)
+                elif contains_sakura_marker(candidate):
+                    scripts.append(candidate)
+            else:
+                flush_group()
+            continue
+        if not c.isspace():
+            flush_group()
+        i += 1
+    flush_group()
+    return scripts
+
+
+def extract_candidate_scripts(filename: str, content: str) -> List[str]:
+    ext = Path(filename).suffix.lower().lstrip(".")
+    if ext == "sat" or SATORI_HEADER_LINE.search(content):
+        return extract_satori_scripts(content)
+
+    results: List[str] = []
+    if ext == "txt":
+        for line in content.lstrip("\ufeff").splitlines():
+            if not line or line.startswith(";"):
+                continue
+            if "," in line:
+                key, val = line.split(",", 1)
+                if key not in BUILTIN_NON_DIALOGUE_KEYS and contains_sakura_marker(val):
+                    results.append(val)
+    if ext in ("dic", "aya") or "{" in content:
+        results.extend(extract_yaya_scripts(content))
+    if ext == "kis" or ":" in content or "=" in content:
+        for line in content.splitlines():
+            trimmed = line.strip()
+            if not trimmed or trimmed.startswith(("#", "//")):
+                continue
+            m = KAWARI_ENTRY.match(trimmed)
+            if m and contains_sakura_marker(m.group(1)):
+                results.append(m.group(1).strip())
+    return results
+
+
+def _skip_balanced(script: str, start: int, open_ch: str, close_ch: str) -> int:
+    depth = 1
+    i = start
+    while i < len(script) and depth > 0:
+        if script[i] == open_ch:
+            depth += 1
+        elif script[i] == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def _skip_bracket(script: str, start: int) -> int:
+    if start >= len(script) or script[start] != "[":
+        return start
+    i = start + 1
+    while i < len(script) and script[i] != "]":
+        if script[i] == "\\" and i + 1 < len(script) and script[i + 1] in ESCAPED_CHARS:
+            i += 2
+        else:
+            i += 1
+    return i + 1 if i < len(script) else len(script)
+
+
+def parse_sakurascript_to_beats(
+    script: str, sakura_name: str = "", kero_name: str = ""
+) -> List[DialogueBeat]:
+    beats: List[DialogueBeat] = []
+    speaker = "sakura"
+    buf: List[str] = []
+
+    def flush() -> None:
+        cleaned = WHITESPACE_PATTERN.sub(" ", "".join(buf)).strip()
+        buf.clear()
+        if not cleaned:
+            return
+        if beats and beats[-1].speaker == speaker:
+            merged = WHITESPACE_PATTERN.sub(" ", f"{beats[-1].text} {cleaned}").strip()
+            beats[-1] = DialogueBeat(speaker, merged)
+        else:
+            beats.append(DialogueBeat(speaker, cleaned))
+
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if ch == "\\" and i + 1 < n and script[i + 1] in ESCAPED_CHARS:
+            buf.append(script[i + 1])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and script[i + 1] in ("{", "("):
+            close_ch = "}" if script[i + 1] == "{" else ")"
+            i = _skip_balanced(script, i + 2, script[i + 1], close_ch)
+            continue
+        if ch == "%":
+            if i + 1 < n and script[i + 1] in ("(", "["):
+                close_ch = ")" if script[i + 1] == "(" else "]"
+                i = _skip_balanced(script, i + 2, script[i + 1], close_ch)
+                continue
+            if script.startswith("%selfname2", i):
+                i += len("%selfname2")
+                if sakura_name:
+                    buf.append(sakura_name)
+            elif script.startswith("%selfname", i):
+                i += len("%selfname")
+                if sakura_name:
+                    buf.append(sakura_name)
+            elif script.startswith("%keroname", i):
+                i += len("%keroname")
+                if kero_name:
+                    buf.append(kero_name)
+            else:
+                m = MACRO_PATTERN.match(script, i)
+                if m:
+                    i = m.end()
+                else:
+                    buf.append("%")
+                    i += 1
+            continue
+        if ch != "\\":
+            buf.append(ch)
+            i += 1
+            continue
+
+        i += 1
+        if i >= n:
+            break
+        tag = script[i]
+        i += 1
+        if tag in ("0", "h"):
+            if speaker != "sakura":
+                flush()
+                speaker = "sakura"
+        elif tag in ("1", "u"):
+            if speaker != "kero":
+                flush()
+                speaker = "kero"
+        elif tag == "n":
+            i = _skip_bracket(script, i)
+            buf.append(" ")
+        elif tag == "_":
+            if i < n:
+                sub = script[i]
+                i += 1
+                if sub == "n":
+                    buf.append(" ")
+                elif sub in ("q", "s", "V"):
+                    pass
+                else:
+                    i = _skip_bracket(script, i)
+        elif tag in ("s", "i", "w", "b"):
+            if i < n and script[i] == "[":
+                i = _skip_bracket(script, i)
+            elif i < n and script[i].isdigit():
+                i += 1
+        elif tag in ("q", "!"):
+            i = _skip_bracket(script, i)
+        elif tag in ("c", "e", "-", "4", "5", "6", "v"):
+            pass
+        else:
+            i = _skip_bracket(script, i)
+
+    flush()
+    return beats
+
+
+def is_dictionary_candidate(filename: str) -> bool:
+    lower = filename.lower()
+    if lower in SKIPPED_FILENAMES or lower.startswith(SKIPPED_PREFIXES) or lower.endswith("_savedata.txt"):
+        return False
+    return Path(lower).suffix in ALLOWED_DICT_EXTENSIONS
+
+
+def _pick_spread(items: List[DialogueSample], count: int) -> List[DialogueSample]:
+    if count <= 0 or not items:
+        return []
+    if len(items) <= count:
+        return items
+    if count == 1:
+        return [items[0]]
+    step = (len(items) - 1) / float(count - 1)
+    seen_indices: Set[int] = set()
+    picked: List[DialogueSample] = []
+    for idx in range(count):
+        pos = min(max(int(idx * step), 0), len(items) - 1)
+        if pos not in seen_indices:
+            seen_indices.add(pos)
+            picked.append(items[pos])
+    return picked
+
+
+def select_diverse_samples(samples: List[DialogueSample], max_samples: int) -> List[DialogueSample]:
+    if max_samples <= 0 or not samples:
+        return []
+    if len(samples) <= max_samples:
+        return samples
+
+    multi = [s for s in samples if len({b.speaker for b in s.beats}) > 1]
+    single = [s for s in samples if len({b.speaker for b in s.beats}) <= 1]
+    target_multi = min(len(multi), (max_samples + 1) // 2)
+    selected = _pick_spread(multi, target_multi)
+    selected.extend(_pick_spread(single, max_samples - len(selected)))
+
+    if len(selected) < max_samples:
+        used = {"\n".join(f"{b.speaker}:{b.text}" for b in s.beats) for s in selected}
+        for s in samples:
+            if len(selected) >= max_samples:
+                break
+            key = "\n".join(f"{b.speaker}:{b.text}" for b in s.beats)
+            if key not in used:
+                used.add(key)
+                selected.append(s)
+    return selected
+
+
+def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfile:
+    descript_fields: Dict[str, str] = {}
+    surfaces: Set[int] = set()
+    dict_files: List[Tuple[str, bytes]] = []
+    fallback_name = ghost_path.stem if ghost_path.is_file() else ghost_path.name
+
+    if ghost_path.is_file():
+        with zipfile.ZipFile(ghost_path, "r") as zf:
+            names = [n.replace("\\", "/").lstrip("/") for n in zf.namelist() if not n.endswith("/")]
+            prefix = ""
+            if not any(n.lower() == "ghost/master/descript.txt" for n in names):
+                nested = next(
+                    (n for n in names if n.lower().endswith("/ghost/master/descript.txt")), None
+                )
+                if nested:
+                    prefix = nested.split("ghost/master/", 1)[0]
+            for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                if info.is_dir():
+                    continue
+                norm = info.filename.replace("\\", "/").lstrip("/")
+                if prefix and not norm.startswith(prefix):
+                    continue
+                rel = norm[len(prefix) :] if prefix else norm
+                lower = rel.lower()
+                if lower == "ghost/master/descript.txt":
+                    descript_fields = decode_descriptor(zf.read(info))
+                elif lower.startswith("shell/master/") and "/" not in rel[len("shell/master/") :]:
+                    m = SURFACE_PATTERN.match(Path(rel).name)
+                    if m:
+                        surfaces.add(int(m.group(1)))
+                elif lower.startswith("ghost/master/"):
+                    segments = lower[len("ghost/master/") :].split("/")
+                    if any(seg in SKIPPED_SUBDIRS for seg in segments[:-1]):
+                        continue
+                    fname = Path(rel).name
+                    if is_dictionary_candidate(fname):
+                        if info.file_size > DICTIONARY_BYTE_LIMIT:
+                            continue
+                        dict_files.append((fname, zf.read(info)))
+    elif ghost_path.is_dir():
+        descript_file = ghost_path / "ghost" / "master" / "descript.txt"
+        if descript_file.is_file():
+            descript_fields = decode_descriptor(descript_file.read_bytes())
+        shell_dir = ghost_path / "shell" / "master"
+        if shell_dir.is_dir():
+            for child in shell_dir.iterdir():
+                if child.is_file():
+                    m = SURFACE_PATTERN.match(child.name)
+                    if m:
+                        surfaces.add(int(m.group(1)))
+        master_dir = ghost_path / "ghost" / "master"
+        if master_dir.is_dir():
+            for root, dirs, files in os.walk(master_dir):
+                dirs[:] = [d for d in dirs if d.lower() not in SKIPPED_SUBDIRS]
+                for fname in sorted(files):
+                    if is_dictionary_candidate(fname):
+                        fpath = Path(root) / fname
+                        if fpath.stat().st_size > DICTIONARY_BYTE_LIMIT:
+                            continue
+                        dict_files.append((fname, fpath.read_bytes()))
+    else:
+        raise FileNotFoundError(f"Ghost path not found: {ghost_path}")
+
+    ghost_name = descript_fields.get("name", "").strip() or fallback_name
+    sakura_name = descript_fields.get("sakura.name", "").strip() or "Sakura"
+    kero_name = descript_fields.get("kero.name", "").strip() or "Kero"
+    craftman = (
+        descript_fields.get("craftmanw", "").strip()
+        or descript_fields.get("craftman", "").strip()
+        or None
+    )
+
+    seen: Set[str] = set()
+    samples: List[DialogueSample] = []
+    for fname, raw_bytes in dict_files:
+        text = decode_dictionary_bytes(raw_bytes)
+        for script in extract_candidate_scripts(fname, text):
+            beats = parse_sakurascript_to_beats(script, sakura_name, kero_name)
+            if not beats:
+                continue
+            total_chars = sum(len(b.text) for b in beats)
+            if total_chars < 4 or total_chars > 320:
+                continue
+            if not all(
+                HAS_WORD_CHAR.search(b.text) and not UNRESOLVED_EXPANSION.search(b.text)
+                for b in beats
+            ):
+                continue
+            key = "\n".join(f"{b.speaker}:{b.text}" for b in beats)
+            if key not in seen:
+                seen.add(key)
+                samples.append(DialogueSample(beats))
+
+    return GhostPersonaProfile(
+        ghost_name=ghost_name,
+        sakura_name=sakura_name,
+        kero_name=kero_name,
+        craftman=craftman,
+        available_surfaces=surfaces,
+        samples=select_diverse_samples(samples, max_samples),
+    )
+
+
+def build_chat_payload(
+    profile: GhostPersonaProfile,
+    prompt_prefix: str,
+    recent_lines: Sequence[str],
+    turn_index: int,
+    model: str,
+    temperature: float,
+    no_system: bool = False,
+) -> dict:
+    recent_block = ""
+    if recent_lines:
+        recent_block = (
+            "\n\nRecent lines to avoid repeating:\n"
+            + "\n".join(f"- {line}" for line in recent_lines[-6:])
+        )
+    user_prompt = (
+        f"Generate idle banter turn #{turn_index + 1} between {profile.sakura_name} (sakura) "
+        f"and {profile.kero_name} (kero). Respond ONLY as JSON: "
+        '{"beats":[{"speaker":"sakura","text":"..."},{"speaker":"kero","text":"..."}]}'
+        f"{recent_block}"
+    )
+    messages = (
+        [{"role": "user", "content": f"{prompt_prefix}\n\n{user_prompt}"}]
+        if no_system
+        else [
+            {"role": "system", "content": prompt_prefix},
+            {"role": "user", "content": user_prompt},
+        ]
+    )
+    return {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": 256,
+        "stream": False,
+        "messages": messages,
+    }
+
+
+def parse_generated_beats(content: str) -> List[DialogueBeat]:
+    text = content.strip()
+    if text.startswith("```"):
+        lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+        text = "\n".join(lines).strip()
+    try:
+        data = json.loads(text)
+        raw_beats = data.get("beats", [])
+        parsed: List[DialogueBeat] = []
+        for item in raw_beats:
+            speaker = str(item.get("speaker", "")).strip().lower()
+            line = WHITESPACE_PATTERN.sub(" ", str(item.get("text", ""))).strip()
+            if speaker in ("sakura", "kero") and line:
+                parsed.append(DialogueBeat(speaker, line))
+        if parsed:
+            return parsed
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        pass
+
+    fallback: List[DialogueBeat] = []
+    for line in text.splitlines():
+        if ":" in line:
+            sp, body = line.split(":", 1)
+            sp_norm = sp.strip().lower()
+            body_norm = body.strip()
+            if sp_norm in ("sakura", "kero") and body_norm:
+                fallback.append(DialogueBeat(sp_norm, body_norm))
+    return fallback
+
+
+def resolve_ghost_path(ghost_arg: str, manifest_path: Optional[str]) -> Path:
+    direct = Path(ghost_arg)
+    if direct.exists() or not manifest_path:
+        return direct
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    root_hint = Path(manifest.get("sourceRootHint", ""))
+    query = ghost_arg.lower()
+    for row in manifest.get("rows", []):
+        title = str(row.get("title", ""))
+        rel = str(row.get("relativePath", ""))
+        sha = str(row.get("sha256", ""))
+        if (
+            query == title.lower()
+            or query == rel.lower()
+            or (sha and sha.lower().startswith(query))
+            or query in title.lower()
+        ):
+            candidate = root_hint / rel
+            if candidate.exists():
+                return candidate
+    raise FileNotFoundError(f"Could not resolve ghost '{ghost_arg}' via manifest {manifest_path}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(description="Evaluate ghost persona extraction with LM Studio.")
+    parser.add_argument("--ghost", required=True, help="Path or manifest query for .nar/.zip or ghost dir")
+    parser.add_argument("--manifest", default=None, help="Optional extra-corpus-manifest.json for lookup")
+    parser.add_argument("--base-url", default="http://localhost:1234/v1", help="OpenAI-compatible base URL")
+    parser.add_argument("--model", default="local-model", help="Model ID to pass in chat/completions")
+    parser.add_argument("--turns", type=int, default=5, help="Number of banter turns to generate")
+    parser.add_argument("--max-samples", type=int, default=8, help="Max dialogue examples in prompt prefix")
+    parser.add_argument("--temperature", type=float, default=0.8, help="Sampling temperature")
+    parser.add_argument("--no-system", action="store_true", help="Fold system prompt into user message")
+    parser.add_argument("--dry-run", action="store_true", help="Print profile and JSON payload without HTTP calls")
+    args = parser.parse_args(argv)
+
+    profile = extract_persona(resolve_ghost_path(args.ghost, args.manifest), max_samples=args.max_samples)
+    prompt_prefix = profile.to_prompt_prefix(max_samples=args.max_samples)
+
+    if args.dry_run:
+        print("=== Extracted Persona Profile ===")
+        print(prompt_prefix)
+        print("\n=== Sample OpenAI Chat Completions Payload ===")
+        payload = build_chat_payload(
+            profile=profile,
+            prompt_prefix=prompt_prefix,
+            recent_lines=[],
+            turn_index=0,
+            model=args.model,
+            temperature=args.temperature,
+            no_system=args.no_system,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    endpoint = f"{args.base_url.rstrip('/')}/chat/completions"
+    recent_lines: List[str] = []
+    seen_normalized: Set[str] = set()
+    duplicate_count = 0
+    for turn in range(max(1, args.turns)):
+        payload = build_chat_payload(
+            profile=profile,
+            prompt_prefix=prompt_prefix,
+            recent_lines=recent_lines,
+            turn_index=turn,
+            model=args.model,
+            temperature=args.temperature,
+            no_system=args.no_system,
+        )
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        start = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                resp_data = json.loads(resp.read().decode("utf-8"))
+            content = resp_data["choices"][0]["message"]["content"]
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, ValueError) as exc:
+            print(f"Turn {turn + 1} failed: {exc}", file=sys.stderr)
+            return 1
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        beats = parse_generated_beats(content)
+        print(f"--- Turn {turn + 1} ({elapsed_ms:.0f} ms, {len(beats)} beats) ---")
+        for beat in beats:
+            print(f"  [{beat.speaker}] {beat.text}")
+            norm_key = beat.text.strip().lower()
+            if norm_key in seen_normalized:
+                duplicate_count += 1
+            seen_normalized.add(norm_key)
+            recent_lines.append(f"{beat.speaker}: {beat.text}")
+        recent_lines = recent_lines[-12:]
+    print(f"=== Summary: {args.turns} turns, {duplicate_count} duplicate beats ===")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
