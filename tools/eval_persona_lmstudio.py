@@ -9,7 +9,9 @@ implementation under `app/src/main/kotlin/com/cattailsw/nanidroid/ai/`.
 from __future__ import annotations
 
 import argparse
+import base64
 import codecs
+import html
 import json
 import os
 import re
@@ -1229,6 +1231,224 @@ def resolve_ghost_path(ghost_arg: str, manifest_path: Optional[str]) -> Path:
     raise FileNotFoundError(f"Could not resolve ghost '{ghost_arg}' via manifest {manifest_path}")
 
 
+MIN_BEAT_HOLD_MS = 1200
+MAX_BEAT_HOLD_MS = 3500
+MS_PER_CHAR = 65
+
+EMOTION_TOPICS: Tuple[str, ...] = (
+    "discovering a wonderful surprise treat (happy, excited)",
+    "complaining about a minor annoyance or being interrupted (mildly annoyed, grumpy)",
+    "yawning and feeling super drowsy right now (sleepy, tired)",
+    "hearing a sudden unexpected sound nearby (startled, surprised)",
+    "getting complimented unexpectedly (shy, embarrassed, flustered)",
+)
+
+
+def compute_beat_hold_ms(text: str, min_hold_ms: int = MIN_BEAT_HOLD_MS) -> int:
+    """Compute a human-readable hold time so expressions never flash too quickly."""
+    floor_ms = max(400, min_hold_ms)
+    estimated = len(text.strip()) * MS_PER_CHAR
+    return max(floor_ms, min(MAX_BEAT_HOLD_MS, estimated))
+
+
+def escape_sakurascript_text(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
+
+
+def compile_beats_to_sakurascript(
+    beats: Sequence[DialogueBeat],
+    min_hold_ms: int = MIN_BEAT_HOLD_MS,
+) -> str:
+    parts: List[str] = []
+    for idx, beat in enumerate(beats):
+        scope = "\\0" if beat.speaker == "sakura" else "\\1"
+        surf = f"\\s[{beat.surface}]" if beat.surface is not None else ""
+        parts.append(f"{scope}{surf}{escape_sakurascript_text(beat.text)}")
+        hold_ms = compute_beat_hold_ms(beat.text, min_hold_ms=min_hold_ms)
+        if idx < len(beats) - 1:
+            parts.append(f"\\_w[{hold_ms}]")
+        else:
+            parts.append(f"\\_w[{hold_ms}]\\e")
+    return "".join(parts)
+
+
+def load_surface_images(ghost_path: Path, surface_ids: Set[int]) -> Dict[int, str]:
+    """Load base64 data URIs for the requested surface PNGs from the ghost's primary shell."""
+    if not surface_ids:
+        return {}
+    images: Dict[int, str] = {}
+    if ghost_path.is_file():
+        with zipfile.ZipFile(ghost_path, "r") as zf:
+            names = [n.replace("\\", "/").lstrip("/") for n in zf.namelist() if not n.endswith("/")]
+            prefix = ""
+            if not any(n.lower() == "ghost/master/descript.txt" for n in names):
+                nested = next(
+                    (n for n in names if n.lower().endswith("/ghost/master/descript.txt")), None
+                )
+                if nested:
+                    prefix = nested.split("ghost/master/", 1)[0]
+            rel_names = [
+                n[len(prefix) :] if prefix else n
+                for n in names
+                if not prefix or n.startswith(prefix)
+            ]
+            shell_prefix = _resolve_archive_shell_prefix(rel_names)
+            if not shell_prefix:
+                return {}
+            for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                if info.is_dir():
+                    continue
+                norm = info.filename.replace("\\", "/").lstrip("/")
+                if prefix and not norm.startswith(prefix):
+                    continue
+                rel = norm[len(prefix) :] if prefix else norm
+                lower = rel.lower()
+                if lower.startswith(shell_prefix) and "/" not in lower[len(shell_prefix) :]:
+                    m = SURFACE_PATTERN.match(Path(rel).name)
+                    if m:
+                        sid = int(m.group(1))
+                        if sid in surface_ids and sid not in images and info.file_size <= 5 * 1024 * 1024:
+                            b64 = base64.b64encode(zf.read(info)).decode("ascii")
+                            images[sid] = f"data:image/png;base64,{b64}"
+    elif ghost_path.is_dir():
+        shell_dir = ghost_path / "shell" / "master"
+        if not shell_dir.is_dir():
+            shell_root = ghost_path / "shell"
+            if shell_root.is_dir():
+                shell_dir = next(
+                    (c for c in sorted(shell_root.iterdir(), key=lambda p: p.name.lower()) if c.is_dir()),
+                    shell_dir,
+                )
+        if shell_dir.is_dir():
+            for child in sorted(shell_dir.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_file():
+                    m = SURFACE_PATTERN.match(child.name)
+                    if m:
+                        sid = int(m.group(1))
+                        if sid in surface_ids and sid not in images and child.stat().st_size <= 5 * 1024 * 1024:
+                            b64 = base64.b64encode(child.read_bytes()).decode("ascii")
+                            images[sid] = f"data:image/png;base64,{b64}"
+    return images
+
+
+def render_html_contact_sheet(
+    profile: GhostPersonaProfile,
+    model: str,
+    turns_data: Sequence[dict],
+    surface_images: Dict[int, str],
+    duplicate_count: int,
+    invalid_surfaces: int,
+    min_hold_ms: int,
+) -> str:
+    sakura_used = sorted({b.surface for t in turns_data for b in t["beats"] if b.speaker == "sakura" and b.surface is not None})
+    kero_used = sorted({b.surface for t in turns_data for b in t["beats"] if b.speaker == "kero" and b.surface is not None})
+
+    def img_tag(sid: Optional[int]) -> str:
+        if sid is not None and sid in surface_images:
+            return f'<img src="{surface_images[sid]}" alt="surface {sid}" class="sprite" />'
+        label = f"s={sid}" if sid is not None else "no surface"
+        return f'<div class="sprite missing">{html.escape(label)}</div>'
+
+    def palette_html(title: str, hints: Sequence[SurfaceHint]) -> str:
+        if not hints:
+            return ""
+        cards = []
+        for h in hints:
+            desc = h.label or h.sample_text or ""
+            cards.append(
+                f'<div class="pcard">{img_tag(h.id)}'
+                f'<div class="pid">s={h.id} (n={h.count})</div>'
+                f'<div class="pdesc">{html.escape(desc)}</div></div>'
+            )
+        return f"<h3>{html.escape(title)}</h3><div class=\"palette\">{''.join(cards)}</div>"
+
+    turn_cards = []
+    for idx, t in enumerate(turns_data, start=1):
+        topic = t.get("topic") or "open"
+        elapsed = t.get("elapsed_ms", 0.0)
+        beats: Sequence[DialogueBeat] = t["beats"]
+        script = t["script"]
+        beat_rows = []
+        for b in beats:
+            hold_ms = compute_beat_hold_ms(b.text, min_hold_ms=min_hold_ms)
+            sp_name = profile.sakura_name if b.speaker == "sakura" else profile.kero_name
+            surf_badge = f"s={b.surface}" if b.surface is not None else "s=none"
+            beat_rows.append(
+                f'<div class="beat {html.escape(b.speaker)}">'
+                f'{img_tag(b.surface)}'
+                f'<div class="bubble">'
+                f'<div class="meta"><strong>{html.escape(sp_name)}</strong> '
+                f'<span class="tag">{html.escape(b.speaker)}</span> '
+                f'<span class="tag">{html.escape(surf_badge)}</span> '
+                f'<span class="tag hold">hold {hold_ms / 1000.0:.2f}s</span></div>'
+                f'<div class="text">{html.escape(b.text)}</div>'
+                f"</div></div>"
+            )
+        turn_cards.append(
+            f'<section class="turn">'
+            f'<h2>Turn {idx} <span class="topic">[{html.escape(topic)}]</span> '
+            f'<span class="latency">{elapsed:.0f} ms</span></h2>'
+            f'<div class="beats">{"".join(beat_rows)}</div>'
+            f'<details><summary>Compiled SakuraScript (with min {min_hold_ms}ms hold)</summary>'
+            f'<pre>{html.escape(script)}</pre></details>'
+            f"</section>"
+        )
+
+    return f"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<title>Expression Contact Sheet — {html.escape(profile.ghost_name)}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 24px; background: #f6f4ef; color: #222; }}
+  h1 {{ margin: 0 0 8px; }}
+  .summary {{ background: #fff; padding: 12px 16px; border-radius: 10px; border: 1px solid #ddd; margin-bottom: 20px; display: flex; flex-wrap: wrap; gap: 16px; }}
+  .palette {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; }}
+  .pcard {{ background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 8px; width: 130px; text-align: center; }}
+  .pcard .sprite {{ height: 110px; max-width: 110px; object-fit: contain; }}
+  .pid {{ font-weight: 600; font-size: 12px; margin-top: 4px; }}
+  .pdesc {{ font-size: 11px; color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .turn {{ background: #fff; border: 1px solid #ddd; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }}
+  .turn h2 {{ margin: 0 0 12px; font-size: 16px; }}
+  .topic {{ font-weight: 400; color: #555; }}
+  .latency {{ float: right; font-size: 12px; color: #666; font-weight: 400; }}
+  .beats {{ display: flex; flex-direction: column; gap: 10px; }}
+  .beat {{ display: flex; align-items: flex-start; gap: 12px; padding: 8px; border-radius: 8px; background: #faf8f4; }}
+  .beat.kero {{ background: #f1f6fa; }}
+  .beat .sprite {{ height: 120px; max-width: 120px; object-fit: contain; flex-shrink: 0; background: repeating-conic-gradient(#eee 0% 25%, #fff 0% 50%) 50% / 12px 12px; border-radius: 6px; }}
+  .sprite.missing {{ display: flex; align-items: center; justify-content: center; width: 96px; height: 96px; font-size: 12px; color: #888; border: 1px dashed #ccc; }}
+  .bubble {{ flex: 1; }}
+  .meta {{ font-size: 12px; margin-bottom: 6px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }}
+  .tag {{ background: #e8e4dc; padding: 2px 6px; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 11px; }}
+  .tag.hold {{ background: #d9efe2; color: #195c34; }}
+  .text {{ font-size: 15px; line-height: 1.5; }}
+  details {{ margin-top: 10px; font-size: 12px; color: #555; }}
+  pre {{ background: #222; color: #eee; padding: 8px 10px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }}
+</style>
+</head>
+<body>
+  <h1>{html.escape(profile.ghost_name)} — Expression Contact Sheet</h1>
+  <div class="summary">
+    <div><strong>Model:</strong> {html.escape(model)}</div>
+    <div><strong>Sakura:</strong> {html.escape(profile.sakura_name)} (used: {sakura_used})</div>
+    <div><strong>Kero:</strong> {html.escape(profile.kero_name) if profile.has_kero else "none (solo)"} (used: {kero_used})</div>
+    <div><strong>Min hold:</strong> {min_hold_ms} ms</div>
+    <div><strong>Duplicates:</strong> {duplicate_count}</div>
+    <div><strong>Invalid surfaces:</strong> {invalid_surfaces}</div>
+  </div>
+  {palette_html(f"Sakura Palette ({profile.sakura_name})", profile.sakura_surfaces)}
+  {palette_html(f"Kero Palette ({profile.kero_name})", profile.kero_surfaces) if profile.has_kero else ""}
+  {"".join(turn_cards)}
+</body>
+</html>
+"""
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1244,7 +1464,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-samples", type=int, default=8, help="Max dialogue examples in prompt prefix")
     parser.add_argument("--temperature", type=float, default=0.8, help="Sampling temperature")
     parser.add_argument("--topics", default=None, help="Pipe-separated custom topic seeds (e.g. 'tea|rain|sleep')")
+    parser.add_argument("--emotion-topics", action="store_true", help="Use 5-emotion topic set to test expression switching")
     parser.add_argument("--no-topics", action="store_true", help="Disable per-turn topic seeding")
+    parser.add_argument("--min-hold-ms", type=int, default=MIN_BEAT_HOLD_MS, help="Min hold time per beat in ms (default 1200)")
+    parser.add_argument("--html-report", default=None, help="Optional path to write a visual HTML contact sheet")
     parser.add_argument("--no-system", action="store_true", help="Fold system prompt into user message")
     parser.add_argument("--dry-run", action="store_true", help="Print profile and JSON payload without HTTP calls")
     args = parser.parse_args(argv)
@@ -1253,11 +1476,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.no_topics:
         if args.topics:
             topics = [t.strip() for t in args.topics.split("|") if t.strip()]
+        elif args.emotion_topics:
+            topics = list(EMOTION_TOPICS)
         else:
             topics = list(DEFAULT_TOPICS)
 
-    profile = extract_persona(resolve_ghost_path(args.ghost, args.manifest), max_samples=args.max_samples)
-    if not args.no_topics and not args.topics and not profile.has_kero:
+    ghost_path = resolve_ghost_path(args.ghost, args.manifest)
+    profile = extract_persona(ghost_path, max_samples=args.max_samples)
+    if not args.no_topics and not args.topics and not args.emotion_topics and not profile.has_kero:
         topics = list(SOLO_DEFAULT_TOPICS)
     prompt_prefix = profile.to_prompt_prefix(max_samples=args.max_samples)
 
@@ -1283,6 +1509,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     seen_normalized: Set[str] = set()
     duplicate_count = 0
     invalid_surfaces = 0
+    turns_data: List[dict] = []
     for turn in range(max(1, args.turns)):
         topic = topics[turn % len(topics)] if topics else None
         payload = build_chat_payload(
@@ -1312,11 +1539,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elapsed_ms = (time.monotonic() - start) * 1000.0
         beats, turn_invalid = parse_generated_beats(content, profile=profile)
         invalid_surfaces += turn_invalid
+        compiled_script = compile_beats_to_sakurascript(beats, min_hold_ms=args.min_hold_ms)
+        turns_data.append(
+            {
+                "topic": topic,
+                "elapsed_ms": elapsed_ms,
+                "beats": beats,
+                "script": compiled_script,
+            }
+        )
         topic_tag = f" [topic: {topic}]" if topic else ""
         print(f"--- Turn {turn + 1}{topic_tag} ({elapsed_ms:.0f} ms, {len(beats)} beats) ---")
         for beat in beats:
             surface_tag = f" s={beat.surface}" if beat.surface is not None else ""
-            print(f"  [{beat.speaker}{surface_tag}] {beat.text}")
+            hold_ms = compute_beat_hold_ms(beat.text, min_hold_ms=args.min_hold_ms)
+            print(f"  [{beat.speaker}{surface_tag} hold={hold_ms}ms] {beat.text}")
             norm_key = beat.text.strip().lower()
             if norm_key in seen_normalized:
                 duplicate_count += 1
@@ -1324,6 +1561,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             recent_lines.append(f"{beat.speaker}: {beat.text}")
         recent_lines = recent_lines[-12:]
     print(f"=== Summary: {args.turns} turns, {duplicate_count} duplicate beats, {invalid_surfaces} invalid surfaces ===")
+    if args.html_report:
+        needed_ids: Set[int] = set()
+        for h in profile.sakura_surfaces:
+            needed_ids.add(h.id)
+        for h in profile.kero_surfaces:
+            needed_ids.add(h.id)
+        for t in turns_data:
+            for b in t["beats"]:
+                if b.surface is not None:
+                    needed_ids.add(b.surface)
+        images = load_surface_images(ghost_path, needed_ids)
+        report_html = render_html_contact_sheet(
+            profile=profile,
+            model=args.model,
+            turns_data=turns_data,
+            surface_images=images,
+            duplicate_count=duplicate_count,
+            invalid_surfaces=invalid_surfaces,
+            min_hold_ms=args.min_hold_ms,
+        )
+        out_path = Path(args.html_report)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report_html, encoding="utf-8")
+        print(f"Wrote visual contact sheet to {out_path}")
     return 0
 
 
