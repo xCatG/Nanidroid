@@ -5,7 +5,8 @@ package com.cattailsw.nanidroid.ai
  */
 data class DialogueBeat(
     val speaker: String,
-    val text: String
+    val text: String,
+    val surface: Int? = null
 )
 
 /**
@@ -13,6 +14,16 @@ data class DialogueBeat(
  */
 data class DialogueSample(
     val beats: List<DialogueBeat>
+)
+
+/**
+ * Observed surface metadata for a speaker, optionally enriched with an alias label from `surfaces.txt`.
+ */
+data class SurfaceHint(
+    val id: Int,
+    val label: String? = null,
+    val sampleText: String? = null,
+    val count: Int = 0
 )
 
 /**
@@ -24,8 +35,57 @@ data class GhostPersonaProfile(
     val keroName: String,
     val craftman: String?,
     val availableSurfaces: Set<Int>,
-    val samples: List<DialogueSample>
+    val samples: List<DialogueSample>,
+    val hasKero: Boolean = true,
+    val sakuraSurfaces: List<SurfaceHint> = emptyList(),
+    val keroSurfaces: List<SurfaceHint> = emptyList()
 ) {
+    /**
+     * Returns the set of allowed surface IDs for [speaker], including neutral `0` for `"sakura"`
+     * or `10` for `"kero"` when present in [availableSurfaces].
+     */
+    fun allowedSurfaces(speaker: String): Set<Int> = when (speaker.lowercase()) {
+        "sakura" -> {
+            if (availableSurfaces.isEmpty()) {
+                emptySet()
+            } else {
+                buildSet {
+                    sakuraSurfaces.forEach { add(it.id) }
+                    if (0 in availableSurfaces) add(0)
+                }
+            }
+        }
+        "kero" -> {
+            if (!hasKero || availableSurfaces.isEmpty()) {
+                emptySet()
+            } else {
+                buildSet {
+                    keroSurfaces.forEach { add(it.id) }
+                    if (10 in availableSurfaces) add(10)
+                }
+            }
+        }
+        else -> emptySet()
+    }
+
+    /**
+     * Returns the default surface ID for [speaker], preferring neutral `0` for `"sakura"`
+     * or `10` for `"kero"` when present in [availableSurfaces], else the first safe palette entry.
+     */
+    fun defaultSurface(speaker: String): Int? = when (speaker.lowercase()) {
+        "sakura" -> if (availableSurfaces.isEmpty()) {
+            null
+        } else {
+            0.takeIf { 0 in availableSurfaces } ?: sakuraSurfaces.firstOrNull()?.id
+        }
+        "kero" -> if (!hasKero || availableSurfaces.isEmpty()) {
+            null
+        } else {
+            10.takeIf { 10 in availableSurfaces } ?: keroSurfaces.firstOrNull()?.id
+        }
+        else -> null
+    }
+
     /**
      * Formats a structured `##` prompt prefix suitable for Gemma 4 E2B/E4B and ML Kit `PromptPrefix`,
      * strictly respecting [maxChars].
@@ -42,13 +102,25 @@ data class GhostPersonaProfile(
         val safeKero = sanitizeInline(keroName)
         val safeCraftman = craftman?.let(::sanitizeInline)?.takeIf { it.isNotEmpty() }
 
-        val coreProfileLines = listOf(
-            "## Character Profile",
-            "- Ghost: $safeGhost",
-            "- Sakura (speaker \"sakura\"): $safeSakura",
-            "- Kero (speaker \"kero\"): $safeKero"
-        )
+        val coreProfileLines = buildList {
+            add("## Character Profile")
+            add("- Ghost: $safeGhost")
+            add("- Sakura (speaker \"sakura\"): $safeSakura")
+            if (hasKero) {
+                add("- Kero (speaker \"kero\"): $safeKero")
+            }
+        }
         val authorLine = safeCraftman?.let { "- Author: $it" }
+        val sakuraPaletteLine = if (sakuraSurfaces.isNotEmpty()) {
+            "- Sakura expressions: ${formatSurfacePalette(sakuraSurfaces)}"
+        } else {
+            null
+        }
+        val keroPaletteLine = if (hasKero && keroSurfaces.isNotEmpty()) {
+            "- Kero expressions: ${formatSurfacePalette(keroSurfaces)}"
+        } else {
+            null
+        }
         val surfacesLine = if (availableSurfaces.isNotEmpty()) {
             "- Available surfaces: ${formatSurfaceRanges(availableSurfaces)}"
         } else {
@@ -57,8 +129,16 @@ data class GhostPersonaProfile(
 
         val ruleLines = buildList {
             add("## Rules")
-            add("- Stay in character as $safeSakura (sakura) and $safeKero (kero).")
-            add("- Use only speakers \"sakura\" or \"kero\" with short, natural dialogue beats.")
+            if (hasKero) {
+                add("- Stay in character as $safeSakura (sakura) and $safeKero (kero).")
+                add("- Use only speakers \"sakura\" or \"kero\" with short, natural dialogue beats.")
+            } else {
+                add("- Stay in character as $safeSakura (sakura).")
+                add(
+                    "- Use ONLY speaker \"sakura\" (solo ghost; never invent \"kero\" lines) " +
+                        "with short, natural dialogue beats."
+                )
+            }
             if (availableSurfaces.isNotEmpty()) {
                 add("- Only reference available surface IDs; avoid inventing missing surfaces.")
             }
@@ -66,9 +146,20 @@ data class GhostPersonaProfile(
         }
 
         // Try progressively leaner profile+rules combinations until they fit within maxChars.
+        val hasPalettes = sakuraPaletteLine != null || keroPaletteLine != null
         val profileVariants = buildList {
-            add(coreProfileLines + listOfNotNull(authorLine, surfacesLine))
-            if (surfacesLine != null) add(coreProfileLines + listOfNotNull(authorLine))
+            add(coreProfileLines + listOfNotNull(authorLine, sakuraPaletteLine, keroPaletteLine, surfacesLine))
+            if (hasPalettes && surfacesLine != null) {
+                add(coreProfileLines + listOfNotNull(authorLine, surfacesLine))
+            }
+            if (hasPalettes) {
+                add(coreProfileLines + listOfNotNull(authorLine, sakuraPaletteLine, keroPaletteLine))
+            } else if (surfacesLine != null) {
+                add(coreProfileLines + listOfNotNull(authorLine))
+            }
+            if (hasPalettes) {
+                add(coreProfileLines + listOfNotNull(authorLine))
+            }
             add(coreProfileLines)
         }
 
@@ -131,6 +222,18 @@ data class GhostPersonaProfile(
             "$chosenProfile\n\n$chosenRules"
         }
     }
+
+    private fun formatSurfacePalette(hints: List<SurfaceHint>): String =
+        hints.joinToString(", ") { hint ->
+            val desc = hint.label?.let(::sanitizeInline)?.takeIf { it.isNotEmpty() }
+                ?: hint.sampleText?.let(::sanitizeInline)?.takeIf { it.isNotEmpty() }
+            if (desc != null) {
+                val safeDesc = desc.replace("\"", "'")
+                "${hint.id} (\"$safeDesc\")"
+            } else {
+                "${hint.id}"
+            }
+        }
 
     private fun formatSample(number: Int, sample: DialogueSample): String = buildString {
         sample.beats.forEachIndexed { beatIndex, beat ->

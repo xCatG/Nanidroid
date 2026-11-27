@@ -23,8 +23,8 @@ class GhostPersonaExtractorTest {
 
         assertEquals(
             listOf(
-                DialogueBeat("sakura", "Hello there! How are you?"),
-                DialogueBeat("kero", "I am doing fine.")
+                DialogueBeat("sakura", "Hello there! How are you?", surface = 0),
+                DialogueBeat("kero", "I am doing fine.", surface = 10)
             ),
             beats
         )
@@ -41,8 +41,8 @@ class GhostPersonaExtractorTest {
 
         assertEquals(
             listOf(
-                DialogueBeat("sakura", "Welcome, Alice!"),
-                DialogueBeat("kero", "Hi Bob!")
+                DialogueBeat("sakura", "Welcome, Alice!", surface = 0),
+                DialogueBeat("kero", "Hi Bob!", surface = 10)
             ),
             beats
         )
@@ -50,7 +50,7 @@ class GhostPersonaExtractorTest {
 
     @Test
     fun parseSakuraScriptToBeats_preservesTextAfterUnknownTagsAndEscapes() {
-        val raw = "\\0\\xHello\\dWorld\\p[2]Again \\\\0not-kero \\q[a\\]b,Ev] \\![a,b,c]%(expr)\${var}\\eMid"
+        val raw = "\\0\\xHello\\dWorld\\k[2]Again \\\\0not-kero \\q[a\\]b,Ev] \\![a,b,c]%(expr)\${var}\\eMid"
         val beats = GhostPersonaExtractor.parseSakuraScriptToBeats(raw)
 
         assertEquals(
@@ -299,6 +299,209 @@ class GhostPersonaExtractorTest {
         assertTrue(prefix.contains("## Speech Examples"))
         assertTrue(prefix.contains("## Rules"))
         assertFalse(prefix.contains("\\q["))
+    }
+
+    @Test
+    fun extractFromDirectory_satoriSurfacesVariablesAndChoices() {
+        val directBeats = GhostPersonaExtractor.parseSakuraScriptToBeats(
+            script = "（０）おはよう！（５２）えっ、本当？",
+            isSatori = true
+        )
+        assertEquals(
+            listOf(DialogueBeat("sakura", "おはよう！えっ、本当？", surface = 0)),
+            directBeats
+        )
+        val splitBeats = GhostPersonaExtractor.parseSakuraScriptToBeats(
+            script = "（５２）えっ？\\1（１０）どうした！",
+            isSatori = true
+        )
+        assertEquals(
+            listOf(
+                DialogueBeat("sakura", "えっ？", surface = 52),
+                DialogueBeat("kero", "どうした！", surface = 10)
+            ),
+            splitBeats
+        )
+        val nonSatoriBeats = GhostPersonaExtractor.parseSakuraScriptToBeats(
+            script = "\\0\\s[0]（２０２６）年の予定（笑）\\e",
+            isSatori = false
+        )
+        assertEquals(
+            listOf(DialogueBeat("sakura", "（２０２６）年の予定（笑）", surface = 0)),
+            nonSatoriBeats
+        )
+
+        val ghostDir = createSyntheticGhost(
+            name = "SatoriSurfaceGhost",
+            sakura = "さとり",
+            kero = "うにゅう",
+            surfaces = listOf(0, 10, 52)
+        )
+        File(ghostDir, "ghost/master/dic_satori.txt").writeText(
+            """
+            ＊OnBoot
+            （０）おはよう、今日も頑張ろうね。
+            （５２）えっ、もうお昼！？
+            	＿選択肢A
+            　＿選択肢B
+            1：（１０）落ち着けよ。
+            ＠単語リスト
+            りんご
+            みかん
+
+            ＊OnMidColon
+            ：こんにちは：はい、こんにちは。
+
+            ＊OnUserVar
+            （０）こんにちは、（ユーザ名）さん！
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val profile = GhostPersonaExtractor.extractFromDirectory(ghostDir)
+        assertEquals(2, profile.samples.size)
+        val joined = profile.samples.flatMap { it.beats }.joinToString(" ") { it.text }
+        assertFalse(joined.contains("（０）"))
+        assertFalse(joined.contains("（５２）"))
+        assertFalse(joined.contains("選択肢"))
+        assertFalse(joined.contains("ユーザ名"))
+        assertFalse(joined.contains("りんご"))
+        assertTrue(joined.contains("おはよう"))
+        assertTrue(profile.samples.any { s -> s.beats.size == 2 && s.beats[1].text.contains("はい、こんにちは") })
+        assertTrue(profile.sakuraSurfaces.any { it.id == 0 })
+    }
+
+    @Test
+    fun parseSakuraScriptToBeats_isolatesExtraCharacterSegments() {
+        val raw = "\\0\\s[0]Sakura start.\\p[2]\\s[20]Third character line.\\p[3]Fourth character." +
+            "\\1\\s[10]Kero reply.\\p[0]Sakura end.\\e"
+        val beats = GhostPersonaExtractor.parseSakuraScriptToBeats(raw)
+
+        assertEquals(
+            listOf(
+                DialogueBeat("sakura", "Sakura start.", surface = 0),
+                DialogueBeat("kero", "Kero reply.", surface = 10),
+                DialogueBeat("sakura", "Sakura end.", surface = 0)
+            ),
+            beats
+        )
+        val joined = beats.joinToString(" ") { it.text }
+        assertFalse(joined.contains("Third character"))
+        assertFalse(joined.contains("Fourth character"))
+    }
+
+    @Test
+    fun extractFromDirectory_detectsSoloSakuraGhost() {
+        val ghostDir = createSyntheticGhost(
+            name = "SoloGhost",
+            sakura = "Hana",
+            kero = "UnusedKero",
+            surfaces = listOf(0, 5)
+        )
+        File(ghostDir, "ghost/master/content.txt").writeText(
+            """
+            OnBoot,\0\s[0]\1\s[-1]\0Good morning, it's just me today!\e
+            OnTalk,\0\s[5]The breeze feels nice.\e
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val profile = GhostPersonaExtractor.extractFromDirectory(ghostDir)
+        assertFalse(profile.hasKero)
+        assertTrue(profile.keroSurfaces.isEmpty())
+        assertTrue(profile.allowedSurfaces("kero").isEmpty())
+        assertEquals(null, profile.defaultSurface("kero"))
+
+        val prefix = profile.toPromptPrefix(maxSamples = 8, maxChars = 1800)
+        assertFalse(prefix.contains("- Kero (speaker \"kero\")"))
+        assertTrue(prefix.contains("Use ONLY speaker \"sakura\""))
+    }
+
+    @Test
+    fun extractFromDirectory_parsesSurfaceAliasesAndRanksObservedPalette() {
+        val ghostDir = createSyntheticGhost(
+            name = "AliasGhost",
+            sakura = "Mika",
+            kero = "Pochi",
+            surfaces = listOf(0, 2, 5, 10, 8000, 8001)
+        )
+        File(ghostDir, "shell/master/surfaces.txt").writeText(
+            """
+            sakura.surface.alias
+            {
+                0,[1,2]
+                smile,[5]
+                normal,[0]
+            }
+            kero.surface.alias {
+                happy,[10]
+            }
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+        File(ghostDir, "ghost/master/content.txt").writeText(
+            """
+            OnTalk1,\0\s[5]Haha, that's hilarious!\1\s[10]Right?\e
+            OnTalk2,\0\s[5]Look at this sunny sky!\e
+            OnTalk3,\0\s[5]Yay, snack time!\e
+            OnTalk4,\0\s[0]Good morning.\e
+            OnTalk5,\0\s[0]Time to get started.\e
+            OnTalk6,\0\s[2]Hmm, let me think.\e
+            OnTalk7,\0\s[999]Unlisted surface should be excluded.\e
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val profile = GhostPersonaExtractor.extractFromDirectory(ghostDir, maxSamples = 8)
+        assertTrue(profile.hasKero)
+        assertEquals(listOf(5, 0, 2), profile.sakuraSurfaces.map { it.id })
+        assertEquals("smile", profile.sakuraSurfaces[0].label)
+        assertEquals(3, profile.sakuraSurfaces[0].count)
+        assertEquals("normal", profile.sakuraSurfaces[1].label)
+        assertEquals(null, profile.sakuraSurfaces[2].label)
+        assertTrue(profile.sakuraSurfaces[2].sampleText?.contains("Hmm") == true)
+        assertFalse(profile.sakuraSurfaces.any { it.id == 8000 || it.id == 999 })
+
+        assertEquals(setOf(0, 2, 5), profile.allowedSurfaces("sakura"))
+        assertEquals(0, profile.defaultSurface("sakura"))
+        assertEquals(setOf(10), profile.allowedSurfaces("kero"))
+        assertEquals(10, profile.defaultSurface("kero"))
+
+        val fullPrefix = profile.toPromptPrefix(maxSamples = 8, maxChars = 1800)
+        assertTrue(
+            fullPrefix.contains("- Sakura expressions: 5 (\"smile\"), 0 (\"normal\"), 2 (\"Hmm, let me think.\")")
+        )
+        assertTrue(fullPrefix.contains("- Kero expressions: 10 (\"happy\")"))
+
+        // Under tight budget, expression palettes drop before rules.
+        val tightPrefix = profile.toPromptPrefix(maxSamples = 8, maxChars = 260)
+        assertTrue(tightPrefix.length <= 260)
+        assertTrue(tightPrefix.contains("## Rules"))
+        assertFalse(tightPrefix.contains("- Sakura expressions:"))
+    }
+
+    @Test
+    fun extractFromDirectory_emptyAvailableSurfacesAndShortKeroReply() {
+        val ghostDir = createSyntheticGhost(
+            name = "NoImagesShortKero",
+            sakura = "Aoi",
+            kero = "Ren",
+            surfaces = emptyList()
+        )
+        File(ghostDir, "ghost/master/content.txt").writeText(
+            """
+            OnShortKero,\1\s[10]はい\e
+            OnSakuraTalk,\0\s[8001]Hello world from sakura!\e
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val profile = GhostPersonaExtractor.extractFromDirectory(ghostDir)
+        assertTrue(profile.hasKero)
+        assertTrue(profile.availableSurfaces.isEmpty())
+        assertTrue(profile.sakuraSurfaces.isEmpty())
+        assertTrue(profile.allowedSurfaces("sakura").isEmpty())
+        assertEquals(null, profile.defaultSurface("sakura"))
     }
 
     private fun createSyntheticGhost(

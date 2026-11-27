@@ -18,12 +18,15 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 DICTIONARY_BYTE_LIMIT = 2 * 1024 * 1024
+MAX_PALETTE_SURFACES = 8
+MAX_SNIPPET_CHARS = 30
 ALLOWED_DICT_EXTENSIONS = {".dic", ".txt", ".kis", ".aya", ".sat"}
+SURFACE_ALIAS_FILENAMES = {"surfaces.txt", "surfaces2.txt", "alias.txt"}
 SKIPPED_FILENAMES = {
     "descript.txt",
     "install.txt",
@@ -45,6 +48,7 @@ SATORI_SPEAKER_PREFIX = re.compile(r"^([01]?)：(.*)$")
 KAWARI_ENTRY = re.compile(r"^\s*(?:[A-Za-z0-9_.]+\s*)?[:=]\s*(.+)$")
 MACRO_PATTERN = re.compile(r"%[A-Za-z0-9_]+(?:\$[A-Za-z])?")
 UNRESOLVED_EXPANSION = re.compile(r"(\$\{|\$\(|%\()")
+SATORI_UNRESOLVED_EXPANSION = re.compile(r"（[^）]{1,30}）")
 WHITESPACE_PATTERN = re.compile(r"\s+")
 HAS_WORD_CHAR = re.compile(r"[\w]", re.UNICODE)
 ESCAPED_CHARS = {"\\", "%", "[", "]", ","}
@@ -53,6 +57,13 @@ ESCAPED_CHARS = {"\\", "%", "[", "]", ","}
 def sanitize_inline(value: str) -> str:
     cleaned = re.sub(r"[\r\n]+", " ", value).replace("##", "")
     return WHITESPACE_PATTERN.sub(" ", cleaned).strip()
+
+
+def truncate_snippet(text: str) -> str:
+    cleaned = WHITESPACE_PATTERN.sub(" ", text).strip()
+    if len(cleaned) <= MAX_SNIPPET_CHARS:
+        return cleaned
+    return cleaned[: MAX_SNIPPET_CHARS - 3].rstrip() + "..."
 
 
 def format_surface_ranges(surfaces: Set[int]) -> str:
@@ -77,11 +88,20 @@ def format_surface_ranges(surfaces: Set[int]) -> str:
 class DialogueBeat:
     speaker: str
     text: str
+    surface: Optional[int] = None
 
 
 @dataclass(frozen=True)
 class DialogueSample:
     beats: List[DialogueBeat]
+
+
+@dataclass(frozen=True)
+class SurfaceHint:
+    id: int
+    label: Optional[str] = None
+    sample_text: Optional[str] = None
+    count: int = 0
 
 
 @dataclass(frozen=True)
@@ -92,6 +112,62 @@ class GhostPersonaProfile:
     craftman: Optional[str]
     available_surfaces: Set[int]
     samples: List[DialogueSample]
+    has_kero: bool = True
+    sakura_surfaces: List[SurfaceHint] = field(default_factory=list)
+    kero_surfaces: List[SurfaceHint] = field(default_factory=list)
+
+    def allowed_surfaces(self, speaker: str) -> Set[int]:
+        sp = speaker.strip().lower()
+        if sp == "sakura":
+            if not self.available_surfaces:
+                return set()
+            allowed = {h.id for h in self.sakura_surfaces}
+            if 0 in self.available_surfaces:
+                allowed.add(0)
+            return allowed
+        if sp == "kero":
+            if not self.has_kero or not self.available_surfaces:
+                return set()
+            allowed = {h.id for h in self.kero_surfaces}
+            if 10 in self.available_surfaces:
+                allowed.add(10)
+            return allowed
+        return set()
+
+    def default_surface(self, speaker: str) -> Optional[int]:
+        sp = speaker.strip().lower()
+        if sp == "sakura":
+            if not self.available_surfaces:
+                return None
+            if 0 in self.available_surfaces:
+                return 0
+            return self.sakura_surfaces[0].id if self.sakura_surfaces else None
+        if sp == "kero":
+            if not self.has_kero or not self.available_surfaces:
+                return None
+            if 10 in self.available_surfaces:
+                return 10
+            return self.kero_surfaces[0].id if self.kero_surfaces else None
+        return None
+
+    def _format_surface_palette(self, hints: List[SurfaceHint]) -> str:
+        parts: List[str] = []
+        for hint in hints:
+            desc = (
+                sanitize_inline(hint.label)
+                if hint.label and sanitize_inline(hint.label)
+                else (
+                    sanitize_inline(hint.sample_text)
+                    if hint.sample_text and sanitize_inline(hint.sample_text)
+                    else ""
+                )
+            )
+            if desc:
+                safe_desc = desc.replace('"', "'")
+                parts.append(f'{hint.id} ("{safe_desc}")')
+            else:
+                parts.append(f"{hint.id}")
+        return ", ".join(parts)
 
     def to_prompt_prefix(self, max_samples: int = 8, max_chars: int = 1800) -> str:
         if max_chars <= 0:
@@ -106,30 +182,59 @@ class GhostPersonaProfile:
             "## Character Profile",
             f"- Ghost: {safe_ghost}",
             f'- Sakura (speaker "sakura"): {safe_sakura}',
-            f'- Kero (speaker "kero"): {safe_kero}',
         ]
+        if self.has_kero:
+            core_lines.append(f'- Kero (speaker "kero"): {safe_kero}')
         author_line = f"- Author: {safe_craftman}" if safe_craftman else None
+        sakura_palette_line = (
+            f"- Sakura expressions: {self._format_surface_palette(self.sakura_surfaces)}"
+            if self.sakura_surfaces
+            else None
+        )
+        kero_palette_line = (
+            f"- Kero expressions: {self._format_surface_palette(self.kero_surfaces)}"
+            if self.has_kero and self.kero_surfaces
+            else None
+        )
         surfaces_line = (
             f"- Available surfaces: {format_surface_ranges(self.available_surfaces)}"
             if self.available_surfaces
             else None
         )
 
-        rule_lines = [
-            "## Rules",
-            f"- Stay in character as {safe_sakura} (sakura) and {safe_kero} (kero).",
-            '- Use only speakers "sakura" or "kero" with short, natural dialogue beats.',
-        ]
+        rule_lines = ["## Rules"]
+        if self.has_kero:
+            rule_lines.append(f"- Stay in character as {safe_sakura} (sakura) and {safe_kero} (kero).")
+            rule_lines.append('- Use only speakers "sakura" or "kero" with short, natural dialogue beats.')
+        else:
+            rule_lines.append(f"- Stay in character as {safe_sakura} (sakura).")
+            rule_lines.append(
+                '- Use ONLY speaker "sakura" (solo ghost; never invent "kero" lines) with short, natural dialogue beats.'
+            )
         if self.available_surfaces:
             rule_lines.append(
                 "- Only reference available surface IDs; avoid inventing missing surfaces."
             )
         rule_lines.append("- Avoid repeating recent lines or generic assistant phrasing.")
 
+        has_palettes = bool(sakura_palette_line or kero_palette_line)
         variants = [
-            core_lines + [ln for ln in (author_line, surfaces_line) if ln],
+            core_lines
+            + [
+                ln
+                for ln in (author_line, sakura_palette_line, kero_palette_line, surfaces_line)
+                if ln
+            ],
         ]
-        if surfaces_line:
+        if has_palettes and surfaces_line:
+            variants.append(core_lines + [ln for ln in (author_line, surfaces_line) if ln])
+        if has_palettes:
+            variants.append(
+                core_lines
+                + [ln for ln in (author_line, sakura_palette_line, kero_palette_line) if ln]
+            )
+            variants.append(core_lines + [ln for ln in (author_line,) if ln])
+        elif surfaces_line:
             variants.append(core_lines + [ln for ln in (author_line,) if ln])
         variants.append(core_lines)
 
@@ -226,6 +331,90 @@ def decode_dictionary_bytes(raw: bytes) -> str:
         return raw.decode("cp932", errors="replace")
 
 
+def parse_surface_aliases(surface_files: Sequence[bytes]) -> Tuple[Dict[int, str], Dict[int, str]]:
+    sakura_aliases: Dict[int, str] = {}
+    kero_aliases: Dict[int, str] = {}
+
+    for raw_bytes in surface_files:
+        content = decode_dictionary_bytes(raw_bytes)
+        current_target: Optional[Dict[int, str]] = None
+        pending_target: Optional[Dict[int, str]] = None
+        brace_depth = 0
+
+        for raw_line in content.splitlines():
+            no_comment = raw_line.split("//", 1)[0].strip()
+            if not no_comment:
+                continue
+
+            if brace_depth == 0:
+                lower = no_comment.lower()
+                matched_target: Optional[Dict[int, str]] = None
+                if lower.startswith("sakura.surface.alias"):
+                    matched_target = sakura_aliases
+                elif lower.startswith("kero.surface.alias"):
+                    matched_target = kero_aliases
+
+                if matched_target is not None:
+                    if "{" in no_comment:
+                        current_target = matched_target
+                        brace_depth = no_comment.count("{") - no_comment.count("}")
+                        if brace_depth <= 0:
+                            current_target = None
+                            brace_depth = 0
+                    else:
+                        pending_target = matched_target
+                    continue
+
+                if pending_target is not None and no_comment.startswith("{"):
+                    current_target = pending_target
+                    pending_target = None
+                    brace_depth = no_comment.count("{") - no_comment.count("}")
+                    if brace_depth <= 0:
+                        current_target = None
+                        brace_depth = 0
+                    continue
+
+                pending_target = None
+                continue
+
+            brace_depth += no_comment.count("{") - no_comment.count("}")
+            if brace_depth <= 0:
+                current_target = None
+                brace_depth = 0
+                continue
+
+            if current_target is None or "," not in no_comment:
+                continue
+            lhs, rhs = (part.strip() for part in no_comment.split(",", 1))
+            if not lhs or not rhs:
+                continue
+
+            rhs_inner = rhs.lstrip("[").rstrip("]")
+            rhs_parts = [p.strip() for p in rhs_inner.split(",") if p.strip()]
+            rhs_ids: List[int] = []
+            for p in rhs_parts:
+                try:
+                    rhs_ids.append(int(p))
+                except ValueError:
+                    pass
+
+            if rhs_ids:
+                if not lhs.isdigit():
+                    label = lhs[:MAX_SNIPPET_CHARS]
+                    for sid in rhs_ids:
+                        current_target.setdefault(sid, label)
+            else:
+                try:
+                    lhs_id = int(lhs)
+                except ValueError:
+                    lhs_id = None
+                rhs_label = rhs_inner.strip()
+                if lhs_id is not None and rhs_label and not rhs_label.isdigit():
+                    current_target.setdefault(lhs_id, rhs_label[:MAX_SNIPPET_CHARS])
+
+    return sakura_aliases, kero_aliases
+
+
 def contains_sakura_marker(text: str) -> bool:
     return any(m in text for m in SAKURA_MARKERS) or bool(SAKURA_DIGIT_SURFACE.search(text))
 
@@ -244,6 +433,39 @@ def extract_satori_scripts(content: str) -> List[str]:
         buf.clear()
         current_speaker = 0
 
+    def append_line_body(text: str) -> None:
+        nonlocal current_speaker
+        idx = 0
+        length = len(text)
+        while idx < length:
+            ch = text[idx]
+            if ch == "\\" and idx + 1 < length:
+                tag = text[idx + 1]
+                if tag in ESCAPED_CHARS:
+                    buf.append(ch + tag)
+                    idx += 2
+                    continue
+                if tag in ("0", "h"):
+                    current_speaker = 0
+                elif tag in ("1", "u"):
+                    current_speaker = 1
+                buf.append(ch + tag)
+                idx += 2
+                continue
+            if ch == "（" and _parse_satori_surface_at(text, idx) is not None:
+                close_idx = text.find("）", idx + 1)
+                buf.append(text[idx : close_idx + 1])
+                idx = close_idx + 1
+                continue
+            if ch == "：":
+                current_speaker = 1 - current_speaker
+                buf.append("\\0" if current_speaker == 0 else "\\1")
+                idx += 1
+                continue
+            buf.append(ch)
+            idx += 1
+        buf.append(" ")
+
     for raw_line in content.splitlines():
         trimmed = raw_line.strip()
         if trimmed.startswith(("＃", "#", "//")):
@@ -252,13 +474,17 @@ def extract_satori_scripts(content: str) -> List[str]:
             flush()
             in_block = True
             continue
+        if trimmed.startswith("＠"):
+            flush()
+            in_block = False
+            continue
         if not in_block:
             continue
         if not trimmed:
             if buf:
                 flush()
             continue
-        if trimmed.startswith(("＄", "＠", "＞")):
+        if trimmed.startswith(("＄", "＞", "＿")):
             continue
         m = SATORI_SPEAKER_PREFIX.match(trimmed)
         if m:
@@ -271,12 +497,12 @@ def extract_satori_scripts(content: str) -> List[str]:
                 next_speaker = 0 if not buf else 1 - current_speaker
             current_speaker = next_speaker
             if body:
-                prefix = "\\0" if next_speaker == 0 else "\\1"
-                buf.append(f"{prefix}{body} ")
+                buf.append("\\0" if next_speaker == 0 else "\\1")
+                append_line_body(body)
         else:
             if not buf and not contains_sakura_marker(trimmed):
                 buf.append("\\0")
-            buf.append(f"{trimmed} ")
+            append_line_body(trimmed)
     flush()
     return scripts
 
@@ -356,9 +582,13 @@ def extract_yaya_scripts(content: str) -> List[str]:
 
 
 def extract_candidate_scripts(filename: str, content: str) -> List[str]:
+    return extract_candidate_scripts_with_kind(filename, content)[0]
+
+
+def extract_candidate_scripts_with_kind(filename: str, content: str) -> Tuple[List[str], bool]:
     ext = Path(filename).suffix.lower().lstrip(".")
     if ext == "sat" or SATORI_HEADER_LINE.search(content):
-        return extract_satori_scripts(content)
+        return extract_satori_scripts(content), True
 
     results: List[str] = []
     if ext == "txt":
@@ -379,7 +609,7 @@ def extract_candidate_scripts(filename: str, content: str) -> List[str]:
             m = KAWARI_ENTRY.match(trimmed)
             if m and contains_sakura_marker(m.group(1)):
                 results.append(m.group(1).strip())
-    return results
+    return results, False
 
 
 def _skip_balanced(script: str, start: int, open_ch: str, close_ch: str) -> int:
@@ -406,23 +636,91 @@ def _skip_bracket(script: str, start: int) -> int:
     return i + 1 if i < len(script) else len(script)
 
 
+def _read_int_tag_argument(script: str, start: int) -> Tuple[Optional[int], int]:
+    if start >= len(script):
+        return None, start
+    if script[start] == "[":
+        end = _skip_bracket(script, start)
+        raw = script[start + 1 : end - 1] if end > start + 1 and script[end - 1] == "]" else script[start + 1 : end]
+        try:
+            return int(raw.strip()), end
+        except ValueError:
+            return None, end
+    if script[start].isdigit():
+        return int(script[start]), start + 1
+    return None, start
+
+
+def _parse_satori_surface_at(script: str, start: int) -> Optional[Tuple[int, int]]:
+    if start >= len(script) or script[start] != "（":
+        return None
+    digits: List[str] = []
+    j = start + 1
+    while j < len(script):
+        c = script[j]
+        if "0" <= c <= "9":
+            digits.append(c)
+        elif "０" <= c <= "９":
+            digits.append(chr(ord("0") + ord(c) - ord("０")))
+        else:
+            break
+        j += 1
+    if not digits or j >= len(script) or script[j] != "）":
+        return None
+    return int("".join(digits)), j + 1
+
+
 def parse_sakurascript_to_beats(
-    script: str, sakura_name: str = "", kero_name: str = ""
+    script: str, sakura_name: str = "", kero_name: str = "", is_satori: bool = False
 ) -> List[DialogueBeat]:
     beats: List[DialogueBeat] = []
     speaker = "sakura"
+    sakura_surface: Optional[int] = None
+    kero_surface: Optional[int] = None
+    beat_surface: Optional[int] = None
     buf: List[str] = []
 
+    def active_surface() -> Optional[int]:
+        if speaker == "sakura":
+            return sakura_surface
+        if speaker == "kero":
+            return kero_surface
+        return None
+
+    def record_surface(surface_id: int) -> None:
+        nonlocal sakura_surface, kero_surface, beat_surface
+        if surface_id < 0:
+            return
+        is_blank = not "".join(buf).strip()
+        if speaker == "sakura":
+            sakura_surface = surface_id
+            if is_blank:
+                beat_surface = surface_id
+        elif speaker == "kero":
+            kero_surface = surface_id
+            if is_blank:
+                beat_surface = surface_id
+
     def flush() -> None:
+        nonlocal beat_surface
         cleaned = WHITESPACE_PATTERN.sub(" ", "".join(buf)).strip()
         buf.clear()
-        if not cleaned:
+        if not cleaned or speaker == "other":
+            beat_surface = active_surface()
             return
         if beats and beats[-1].speaker == speaker:
             merged = WHITESPACE_PATTERN.sub(" ", f"{beats[-1].text} {cleaned}").strip()
-            beats[-1] = DialogueBeat(speaker, merged)
+            beats[-1] = DialogueBeat(speaker, merged, beats[-1].surface if beats[-1].surface is not None else beat_surface)
         else:
-            beats.append(DialogueBeat(speaker, cleaned))
+            beats.append(DialogueBeat(speaker, cleaned, beat_surface))
+        beat_surface = active_surface()
+
+    def switch_speaker(next_speaker: str) -> None:
+        nonlocal speaker, beat_surface
+        if speaker != next_speaker:
+            flush()
+            speaker = next_speaker
+            beat_surface = active_surface()
 
     i = 0
     n = len(script)
@@ -432,6 +730,12 @@ def parse_sakurascript_to_beats(
             buf.append(script[i + 1])
             i += 2
             continue
+        if is_satori and ch == "（":
+            parsed_satori = _parse_satori_surface_at(script, i)
+            if parsed_satori is not None:
+                record_surface(parsed_satori[0])
+                i = parsed_satori[1]
+                continue
         if ch == "$" and i + 1 < n and script[i + 1] in ("{", "("):
             close_ch = "}" if script[i + 1] == "{" else ")"
             i = _skip_balanced(script, i + 2, script[i + 1], close_ch)
@@ -472,13 +776,17 @@ def parse_sakurascript_to_beats(
         tag = script[i]
         i += 1
         if tag in ("0", "h"):
-            if speaker != "sakura":
-                flush()
-                speaker = "sakura"
+            switch_speaker("sakura")
         elif tag in ("1", "u"):
-            if speaker != "kero":
-                flush()
-                speaker = "kero"
+            switch_speaker("kero")
+        elif tag == "p":
+            p_id, i = _read_int_tag_argument(script, i)
+            if p_id == 0:
+                switch_speaker("sakura")
+            elif p_id == 1:
+                switch_speaker("kero")
+            else:
+                switch_speaker("other")
         elif tag == "n":
             i = _skip_bracket(script, i)
             buf.append(" ")
@@ -492,7 +800,11 @@ def parse_sakurascript_to_beats(
                     pass
                 else:
                     i = _skip_bracket(script, i)
-        elif tag in ("s", "i", "w", "b"):
+        elif tag == "s":
+            surface_id, i = _read_int_tag_argument(script, i)
+            if surface_id is not None:
+                record_surface(surface_id)
+        elif tag in ("i", "w", "b"):
             if i < n and script[i] == "[":
                 i = _skip_bracket(script, i)
             elif i < n and script[i].isdigit():
@@ -557,9 +869,56 @@ def select_diverse_samples(samples: List[DialogueSample], max_samples: int) -> L
     return selected
 
 
+def _build_surface_palette(
+    observed: Dict[int, Tuple[int, Optional[str]]],
+    available_surfaces: Set[int],
+    aliases: Dict[int, str],
+) -> List[SurfaceHint]:
+    if not available_surfaces or not observed:
+        return []
+    filtered = [
+        (sid, count, snippet)
+        for sid, (count, snippet) in observed.items()
+        if sid in available_surfaces
+    ]
+    filtered.sort(key=lambda item: (-item[1], item[0]))
+    return [
+        SurfaceHint(
+            id=sid,
+            label=aliases.get(sid),
+            sample_text=snippet,
+            count=count,
+        )
+        for sid, count, snippet in filtered[:MAX_PALETTE_SURFACES]
+    ]
+
+
+def _is_credible_beat(beat: DialogueBeat, is_satori: bool) -> bool:
+    return (
+        bool(HAS_WORD_CHAR.search(beat.text))
+        and not UNRESOLVED_EXPANSION.search(beat.text)
+        and (not is_satori or not SATORI_UNRESOLVED_EXPANSION.search(beat.text))
+    )
+
+
+def _resolve_archive_shell_prefix(names: Sequence[str]) -> Optional[str]:
+    if any(n.lower().startswith("shell/master/") for n in names):
+        return "shell/master/"
+    subdirs = []
+    for n in names:
+        lower = n.lower()
+        if lower.startswith("shell/"):
+            rest = lower[len("shell/") :]
+            slash = rest.find("/")
+            if slash > 0:
+                subdirs.append(f"shell/{rest[: slash + 1]}")
+    return min(subdirs) if subdirs else None
+
+
 def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfile:
     descript_fields: Dict[str, str] = {}
     surfaces: Set[int] = set()
+    surface_alias_files: List[bytes] = []
     dict_files: List[Tuple[str, bytes]] = []
     fallback_name = ghost_path.stem if ghost_path.is_file() else ghost_path.name
 
@@ -573,6 +932,12 @@ def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfi
                 )
                 if nested:
                     prefix = nested.split("ghost/master/", 1)[0]
+            rel_names = [
+                n[len(prefix) :] if prefix else n
+                for n in names
+                if not prefix or n.startswith(prefix)
+            ]
+            shell_prefix = _resolve_archive_shell_prefix(rel_names)
             for info in sorted(zf.infolist(), key=lambda x: x.filename):
                 if info.is_dir():
                     continue
@@ -583,10 +948,13 @@ def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfi
                 lower = rel.lower()
                 if lower == "ghost/master/descript.txt":
                     descript_fields = decode_descriptor(zf.read(info))
-                elif lower.startswith("shell/master/") and "/" not in rel[len("shell/master/") :]:
+                elif shell_prefix and lower.startswith(shell_prefix) and "/" not in lower[len(shell_prefix) :]:
+                    fname_lower = Path(rel).name.lower()
                     m = SURFACE_PATTERN.match(Path(rel).name)
                     if m:
                         surfaces.add(int(m.group(1)))
+                    elif fname_lower in SURFACE_ALIAS_FILENAMES and info.file_size <= DICTIONARY_BYTE_LIMIT:
+                        surface_alias_files.append(zf.read(info))
                 elif lower.startswith("ghost/master/"):
                     segments = lower[len("ghost/master/") :].split("/")
                     if any(seg in SKIPPED_SUBDIRS for seg in segments[:-1]):
@@ -601,12 +969,21 @@ def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfi
         if descript_file.is_file():
             descript_fields = decode_descriptor(descript_file.read_bytes())
         shell_dir = ghost_path / "shell" / "master"
+        if not shell_dir.is_dir():
+            shell_root = ghost_path / "shell"
+            if shell_root.is_dir():
+                shell_dir = next(
+                    (c for c in sorted(shell_root.iterdir(), key=lambda p: p.name.lower()) if c.is_dir()),
+                    shell_dir,
+                )
         if shell_dir.is_dir():
-            for child in shell_dir.iterdir():
+            for child in sorted(shell_dir.iterdir(), key=lambda p: p.name.lower()):
                 if child.is_file():
                     m = SURFACE_PATTERN.match(child.name)
                     if m:
                         surfaces.add(int(m.group(1)))
+                    elif child.name.lower() in SURFACE_ALIAS_FILENAMES and child.stat().st_size <= DICTIONARY_BYTE_LIMIT:
+                        surface_alias_files.append(child.read_bytes())
         master_dir = ghost_path / "ghost" / "master"
         if master_dir.is_dir():
             for root, dirs, files in os.walk(master_dir):
@@ -629,26 +1006,42 @@ def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfi
         or None
     )
 
+    sakura_aliases, kero_aliases = parse_surface_aliases(surface_alias_files)
+    sakura_observed: Dict[int, Tuple[int, Optional[str]]] = {}
+    kero_observed: Dict[int, Tuple[int, Optional[str]]] = {}
+
     seen: Set[str] = set()
     samples: List[DialogueSample] = []
+    has_kero = False
     for fname, raw_bytes in dict_files:
         text = decode_dictionary_bytes(raw_bytes)
-        for script in extract_candidate_scripts(fname, text):
-            beats = parse_sakurascript_to_beats(script, sakura_name, kero_name)
+        scripts, is_satori = extract_candidate_scripts_with_kind(fname, text)
+        for script in scripts:
+            beats = parse_sakurascript_to_beats(script, sakura_name, kero_name, is_satori=is_satori)
             if not beats:
                 continue
+            if any(b.speaker == "kero" and _is_credible_beat(b, is_satori) for b in beats):
+                has_kero = True
             total_chars = sum(len(b.text) for b in beats)
             if total_chars < 4 or total_chars > 320:
                 continue
-            if not all(
-                HAS_WORD_CHAR.search(b.text) and not UNRESOLVED_EXPANSION.search(b.text)
-                for b in beats
-            ):
+            if not all(_is_credible_beat(b, is_satori) for b in beats):
                 continue
+            for beat in beats:
+                if beat.surface is not None:
+                    target = sakura_observed if beat.speaker == "sakura" else kero_observed
+                    prev_count, prev_snippet = target.get(beat.surface, (0, None))
+                    target[beat.surface] = (
+                        prev_count + 1,
+                        prev_snippet if prev_snippet is not None else truncate_snippet(beat.text),
+                    )
             key = "\n".join(f"{b.speaker}:{b.text}" for b in beats)
             if key not in seen:
                 seen.add(key)
                 samples.append(DialogueSample(beats))
+
+    sakura_surfaces = _build_surface_palette(sakura_observed, surfaces, sakura_aliases)
+    kero_surfaces = _build_surface_palette(kero_observed, surfaces, kero_aliases) if has_kero else []
 
     return GhostPersonaProfile(
         ghost_name=ghost_name,
@@ -657,6 +1050,9 @@ def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfi
         craftman=craftman,
         available_surfaces=surfaces,
         samples=select_diverse_samples(samples, max_samples),
+        has_kero=has_kero,
+        sakura_surfaces=sakura_surfaces,
+        kero_surfaces=kero_surfaces,
     )
 
 
@@ -665,6 +1061,15 @@ DEFAULT_TOPICS: Tuple[str, ...] = (
     "the weather or season outside the window",
     "reminding the user to stretch or take a short break",
     "a small silly disagreement or harmless rumor between the two of them",
+    "noticing the time of day and what they feel like doing next",
+    "something curious they just noticed on the user's screen or desk",
+)
+
+SOLO_DEFAULT_TOPICS: Tuple[str, ...] = (
+    "a craving for a snack or warm drink right now",
+    "the weather or season outside the window",
+    "reminding the user to stretch or take a short break",
+    "a small daydream or random thought that just popped up",
     "noticing the time of day and what they feel like doing next",
     "something curious they just noticed on the user's screen or desk",
 )
@@ -687,13 +1092,27 @@ def build_chat_payload(
             + "\n".join(f"- {line}" for line in recent_lines[-6:])
         )
     topic_block = f" Topic seed: {topic}." if topic else ""
-    user_prompt = (
-        f"Generate idle banter turn #{turn_index + 1} between {profile.sakura_name} (sakura) "
-        f"and {profile.kero_name} (kero).{topic_block} "
-        "Address each other by character names in dialogue (never literally 'sakura' or 'kero'). "
-        'Respond ONLY as JSON: {"beats":[{"speaker":"sakura","text":"..."},{"speaker":"kero","text":"..."}]}'
-        f"{recent_block}"
-    )
+    sakura_default = profile.default_surface("sakura")
+    sakura_ex = sakura_default if sakura_default is not None else 0
+    if profile.has_kero:
+        kero_default = profile.default_surface("kero")
+        kero_ex = kero_default if kero_default is not None else 10
+        user_prompt = (
+            f"Generate idle banter turn #{turn_index + 1} between {profile.sakura_name} (sakura) "
+            f"and {profile.kero_name} (kero).{topic_block} "
+            "Address each other by character names in dialogue (never literally 'sakura' or 'kero'). "
+            'Respond ONLY as JSON: {"beats":[{"speaker":"sakura","surface":'
+            f'{sakura_ex},"text":"..."}},{{"speaker":"kero","surface":{kero_ex},"text":"..."}}]}}'
+            f"{recent_block}"
+        )
+    else:
+        user_prompt = (
+            f"Generate solo idle line turn #{turn_index + 1} for {profile.sakura_name} (sakura).{topic_block} "
+            "Use ONLY speaker 'sakura' (solo ghost). "
+            'Respond ONLY as JSON: {"beats":[{"speaker":"sakura","surface":'
+            f'{sakura_ex},"text":"..."}}]}}'
+            f"{recent_block}"
+        )
     messages = (
         [{"role": "user", "content": f"{prompt_prefix}\n\n{user_prompt}"}]
         if no_system
@@ -711,22 +1130,65 @@ def build_chat_payload(
     }
 
 
-def parse_generated_beats(content: str) -> List[DialogueBeat]:
+def _validate_surface(
+    raw_surface: object, speaker: str, profile: Optional[GhostPersonaProfile]
+) -> Tuple[Optional[int], bool]:
+    if profile is None:
+        if isinstance(raw_surface, int) and not isinstance(raw_surface, bool):
+            return raw_surface, False
+        return None, False
+
+    allowed = profile.allowed_surfaces(speaker)
+    default_id = profile.default_surface(speaker)
+    if raw_surface is None:
+        return default_id, False
+
+    parsed_id: Optional[int] = None
+    if isinstance(raw_surface, int) and not isinstance(raw_surface, bool):
+        parsed_id = raw_surface
+    elif isinstance(raw_surface, str):
+        try:
+            parsed_id = int(raw_surface.strip())
+        except ValueError:
+            parsed_id = None
+
+    if parsed_id is None:
+        return default_id, True
+    if allowed and parsed_id not in allowed:
+        return default_id, True
+    if not allowed:
+        return default_id, True
+    return parsed_id, False
+
+
+def parse_generated_beats(
+    content: str, profile: Optional[GhostPersonaProfile] = None
+) -> Tuple[List[DialogueBeat], int]:
     text = content.strip()
     if text.startswith("```"):
         lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
         text = "\n".join(lines).strip()
+    invalid_surfaces = 0
     try:
         data = json.loads(text)
         raw_beats = data.get("beats", [])
         parsed: List[DialogueBeat] = []
         for item in raw_beats:
-            speaker = str(item.get("speaker", "")).strip().lower()
-            line = WHITESPACE_PATTERN.sub(" ", str(item.get("text", ""))).strip()
+            if not isinstance(item, dict):
+                continue
+            raw_speaker = item.get("speaker")
+            raw_text = item.get("text")
+            speaker = raw_speaker.strip().lower() if isinstance(raw_speaker, str) else ""
+            line = WHITESPACE_PATTERN.sub(" ", raw_text).strip() if isinstance(raw_text, str) else ""
+            if profile is not None and not profile.has_kero and speaker == "kero":
+                continue
             if speaker in ("sakura", "kero") and line:
-                parsed.append(DialogueBeat(speaker, line))
+                surface_id, was_invalid = _validate_surface(item.get("surface"), speaker, profile)
+                if was_invalid:
+                    invalid_surfaces += 1
+                parsed.append(DialogueBeat(speaker, line, surface_id))
         if parsed:
-            return parsed
+            return parsed, invalid_surfaces
     except (json.JSONDecodeError, AttributeError, TypeError):
         pass
 
@@ -736,9 +1198,12 @@ def parse_generated_beats(content: str) -> List[DialogueBeat]:
             sp, body = line.split(":", 1)
             sp_norm = sp.strip().lower()
             body_norm = body.strip()
+            if profile is not None and not profile.has_kero and sp_norm == "kero":
+                continue
             if sp_norm in ("sakura", "kero") and body_norm:
-                fallback.append(DialogueBeat(sp_norm, body_norm))
-    return fallback
+                default_id = profile.default_surface(sp_norm) if profile is not None else None
+                fallback.append(DialogueBeat(sp_norm, body_norm, default_id))
+    return fallback, invalid_surfaces
 
 
 def resolve_ghost_path(ghost_arg: str, manifest_path: Optional[str]) -> Path:
@@ -792,6 +1257,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             topics = list(DEFAULT_TOPICS)
 
     profile = extract_persona(resolve_ghost_path(args.ghost, args.manifest), max_samples=args.max_samples)
+    if not args.no_topics and not args.topics and not profile.has_kero:
+        topics = list(SOLO_DEFAULT_TOPICS)
     prompt_prefix = profile.to_prompt_prefix(max_samples=args.max_samples)
 
     if args.dry_run:
@@ -815,6 +1282,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     recent_lines: List[str] = []
     seen_normalized: Set[str] = set()
     duplicate_count = 0
+    invalid_surfaces = 0
     for turn in range(max(1, args.turns)):
         topic = topics[turn % len(topics)] if topics else None
         payload = build_chat_payload(
@@ -842,18 +1310,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Turn {turn + 1} failed: {exc}", file=sys.stderr)
             return 1
         elapsed_ms = (time.monotonic() - start) * 1000.0
-        beats = parse_generated_beats(content)
+        beats, turn_invalid = parse_generated_beats(content, profile=profile)
+        invalid_surfaces += turn_invalid
         topic_tag = f" [topic: {topic}]" if topic else ""
         print(f"--- Turn {turn + 1}{topic_tag} ({elapsed_ms:.0f} ms, {len(beats)} beats) ---")
         for beat in beats:
-            print(f"  [{beat.speaker}] {beat.text}")
+            surface_tag = f" s={beat.surface}" if beat.surface is not None else ""
+            print(f"  [{beat.speaker}{surface_tag}] {beat.text}")
             norm_key = beat.text.strip().lower()
             if norm_key in seen_normalized:
                 duplicate_count += 1
             seen_normalized.add(norm_key)
             recent_lines.append(f"{beat.speaker}: {beat.text}")
         recent_lines = recent_lines[-12:]
-    print(f"=== Summary: {args.turns} turns, {duplicate_count} duplicate beats ===")
+    print(f"=== Summary: {args.turns} turns, {duplicate_count} duplicate beats, {invalid_surfaces} invalid surfaces ===")
     return 0
 
 

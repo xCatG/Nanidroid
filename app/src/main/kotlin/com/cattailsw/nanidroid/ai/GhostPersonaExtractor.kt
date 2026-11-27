@@ -22,9 +22,12 @@ object GhostPersonaExtractor {
     private const val DICTIONARY_BYTE_LIMIT = 2 * 1024 * 1024
     private const val MIN_SAMPLE_CHARS = 4
     private const val MAX_SAMPLE_CHARS = 320
+    private const val MAX_PALETTE_SURFACES = 8
+    private const val MAX_SNIPPET_CHARS = 30
 
     private val logger = Logger.getLogger(GhostPersonaExtractor::class.java.name)
     private val ALLOWED_DICT_EXTENSIONS = setOf("dic", "txt", "kis", "aya", "sat")
+    private val SURFACE_ALIAS_FILENAMES = setOf("surfaces.txt", "surfaces2.txt", "alias.txt")
     private val SKIPPED_FILENAMES = setOf(
         "descript.txt",
         "install.txt",
@@ -46,11 +49,17 @@ object GhostPersonaExtractor {
     private val KAWARI_ENTRY = Regex("""^\s*(?:[A-Za-z0-9_.]+\s*)?[:=]\s*(.+)$""")
     private val MACRO_PATTERN = Regex("""%[A-Za-z0-9_]+(?:\$[A-Za-z])?""")
     private val UNRESOLVED_EXPANSION = Regex("""(\$\{|\$\(|%\()""")
+    private val SATORI_UNRESOLVED_EXPANSION = Regex("""（[^）]{1,30}）""")
     private val BUILTIN_NON_DIALOGUE_KEYS = setOf(
         "homeurl",
         "OnGhostChanging",
         "OnGhostChanged",
         "OnInstallFailure"
+    )
+
+    private data class SurfaceObservation(
+        var count: Int = 0,
+        var snippet: String? = null
     )
 
     fun extractFromDirectory(ghostDir: File, maxSamples: Int = 8): GhostPersonaProfile {
@@ -65,7 +74,9 @@ object GhostPersonaExtractor {
             emptyMap()
         }
 
-        val surfaces = scanSurfacesFromDirectory(ghostDir)
+        val shellDir = resolveShellDir(ghostDir)
+        val surfaces = scanSurfacesFromDirectory(shellDir)
+        val surfaceAliasFiles = readSurfaceAliasFilesFromDirectory(shellDir)
         val masterDir = findRelativeFile(ghostDir, "ghost/master")
         val dictFiles = if (masterDir != null && masterDir.isDirectory) {
             masterDir.walkTopDown()
@@ -96,6 +107,7 @@ object GhostPersonaExtractor {
             fallbackGhostName = ghostDir.name,
             descriptorFields = descriptorFields,
             availableSurfaces = surfaces,
+            surfaceAliasFiles = surfaceAliasFiles,
             dictionaryContents = dictFiles,
             maxSamples = maxSamples
         )
@@ -141,7 +153,9 @@ object GhostPersonaExtractor {
                     emptyMap()
                 }
 
-                val surfaces = scanSurfacesFromArchive(normalizedEntries.map { it.second })
+                val shellPrefix = resolveArchiveShellPrefix(normalizedEntries.map { it.second })
+                val surfaces = scanSurfacesFromArchive(normalizedEntries.map { it.second }, shellPrefix)
+                val surfaceAliasFiles = readSurfaceAliasFilesFromArchive(zip, normalizedEntries, shellPrefix)
                 val dictContents = normalizedEntries
                     .filter { (_, rel) -> isArchiveDictionaryCandidate(rel) }
                     .sortedBy { it.second }
@@ -168,6 +182,7 @@ object GhostPersonaExtractor {
                     fallbackGhostName = archiveFile.nameWithoutExtension,
                     descriptorFields = descriptorFields,
                     availableSurfaces = surfaces,
+                    surfaceAliasFiles = surfaceAliasFiles,
                     dictionaryContents = dictContents,
                     maxSamples = maxSamples
                 )
@@ -178,6 +193,7 @@ object GhostPersonaExtractor {
         fallbackGhostName: String,
         descriptorFields: Map<String, String>,
         availableSurfaces: Set<Int>,
+        surfaceAliasFiles: List<ByteArray>,
         dictionaryContents: List<Pair<String, ByteArray>>,
         maxSamples: Int
     ): GhostPersonaProfile {
@@ -189,16 +205,44 @@ object GhostPersonaExtractor {
                 ?: descriptorFields["craftman"]?.trim()?.takeIf { it.isNotEmpty() }
             )
 
+        val (sakuraAliases, keroAliases) = parseSurfaceAliases(surfaceAliasFiles)
+        val sakuraObserved = mutableMapOf<Int, SurfaceObservation>()
+        val keroObserved = mutableMapOf<Int, SurfaceObservation>()
+
         val rawSamples = mutableListOf<DialogueSample>()
+        var hasKero = false
         for ((fileName, bytes) in dictionaryContents) {
             val text = decodeDictionaryBytes(bytes)
-            val scripts = extractCandidateScripts(fileName, text)
+            val (scripts, isSatori) = extractCandidateScriptsWithKind(fileName, text)
             for (script in scripts) {
-                val beats = parseSakuraScriptToBeats(script, sakuraName, keroName)
-                if (isUsableSample(beats)) {
+                val beats = parseSakuraScriptToBeats(script, sakuraName, keroName, isSatori = isSatori)
+                if (beats.any { it.speaker == "kero" && isCredibleBeat(it, isSatori) }) {
+                    hasKero = true
+                }
+                if (isUsableSample(beats, isSatori)) {
                     rawSamples += DialogueSample(beats)
+                    for (beat in beats) {
+                        val surfaceId = beat.surface ?: continue
+                        val targetMap = when (beat.speaker) {
+                            "sakura" -> sakuraObserved
+                            "kero" -> keroObserved
+                            else -> null
+                        } ?: continue
+                        val obs = targetMap.getOrPut(surfaceId) { SurfaceObservation() }
+                        obs.count++
+                        if (obs.snippet == null) {
+                            obs.snippet = truncateSnippet(beat.text)
+                        }
+                    }
                 }
             }
+        }
+
+        val sakuraSurfaces = buildSurfacePalette(sakuraObserved, availableSurfaces, sakuraAliases)
+        val keroSurfaces = if (hasKero) {
+            buildSurfacePalette(keroObserved, availableSurfaces, keroAliases)
+        } else {
+            emptyList()
         }
 
         val curated = selectDiverseSamples(deduplicateSamples(rawSamples), maxSamples)
@@ -208,8 +252,123 @@ object GhostPersonaExtractor {
             keroName = keroName,
             craftman = craftman,
             availableSurfaces = availableSurfaces,
-            samples = curated
+            samples = curated,
+            hasKero = hasKero,
+            sakuraSurfaces = sakuraSurfaces,
+            keroSurfaces = keroSurfaces
         )
+    }
+
+    private fun buildSurfacePalette(
+        observed: Map<Int, SurfaceObservation>,
+        availableSurfaces: Set<Int>,
+        aliases: Map<Int, String>
+    ): List<SurfaceHint> {
+        if (availableSurfaces.isEmpty() || observed.isEmpty()) return emptyList()
+        return observed.entries
+            .asSequence()
+            .filter { (id, _) -> id in availableSurfaces }
+            .sortedWith(compareByDescending<Map.Entry<Int, SurfaceObservation>> { it.value.count }.thenBy { it.key })
+            .take(MAX_PALETTE_SURFACES)
+            .map { (id, obs) ->
+                SurfaceHint(
+                    id = id,
+                    label = aliases[id],
+                    sampleText = obs.snippet,
+                    count = obs.count
+                )
+            }
+            .toList()
+    }
+
+    private fun truncateSnippet(text: String): String {
+        val cleaned = text.replace(WHITESPACE, " ").trim()
+        if (cleaned.length <= MAX_SNIPPET_CHARS) return cleaned
+        return cleaned.take(MAX_SNIPPET_CHARS - 3).trimEnd() + "..."
+    }
+
+    internal fun parseSurfaceAliases(surfaceFiles: List<ByteArray>): Pair<Map<Int, String>, Map<Int, String>> {
+        val sakuraAliases = mutableMapOf<Int, String>()
+        val keroAliases = mutableMapOf<Int, String>()
+
+        for (bytes in surfaceFiles) {
+            val content = decodeDictionaryBytes(bytes)
+            var currentTarget: MutableMap<Int, String>? = null
+            var pendingTarget: MutableMap<Int, String>? = null
+            var braceDepth = 0
+
+            for (rawLine in content.split(Regex("\r\n|\n"))) {
+                val noComment = rawLine.substringBefore("//").trim()
+                if (noComment.isEmpty()) continue
+
+                if (braceDepth == 0) {
+                    val lower = noComment.lowercase()
+                    val matchedTarget = when {
+                        lower.startsWith("sakura.surface.alias") -> sakuraAliases
+                        lower.startsWith("kero.surface.alias") -> keroAliases
+                        else -> null
+                    }
+                    if (matchedTarget != null) {
+                        if ('{' in noComment) {
+                            currentTarget = matchedTarget
+                            braceDepth = noComment.count { it == '{' } - noComment.count { it == '}' }
+                            if (braceDepth <= 0) {
+                                currentTarget = null
+                                braceDepth = 0
+                            }
+                        } else {
+                            pendingTarget = matchedTarget
+                        }
+                        continue
+                    }
+                    if (pendingTarget != null && noComment.startsWith("{")) {
+                        currentTarget = pendingTarget
+                        pendingTarget = null
+                        braceDepth = noComment.count { it == '{' } - noComment.count { it == '}' }
+                        if (braceDepth <= 0) {
+                            currentTarget = null
+                            braceDepth = 0
+                        }
+                        continue
+                    }
+                    pendingTarget = null
+                    continue
+                }
+
+                braceDepth += noComment.count { it == '{' } - noComment.count { it == '}' }
+                if (braceDepth <= 0) {
+                    currentTarget = null
+                    braceDepth = 0
+                    continue
+                }
+
+                val target = currentTarget ?: continue
+                val commaIdx = noComment.indexOf(',')
+                if (commaIdx <= 0) continue
+                val lhs = noComment.substring(0, commaIdx).trim()
+                val rhs = noComment.substring(commaIdx + 1).trim()
+                if (lhs.isEmpty() || rhs.isEmpty()) continue
+
+                val rhsIds = rhs.removePrefix("[").removeSuffix("]")
+                    .split(',')
+                    .mapNotNull { it.trim().toIntOrNull() }
+                if (rhsIds.isNotEmpty()) {
+                    if (!lhs.all { it.isDigit() }) {
+                        val label = lhs.take(MAX_SNIPPET_CHARS)
+                        for (id in rhsIds) {
+                            target.putIfAbsent(id, label)
+                        }
+                    }
+                } else {
+                    val lhsId = lhs.toIntOrNull()
+                    val rhsLabel = rhs.removePrefix("[").removeSuffix("]").trim()
+                    if (lhsId != null && rhsLabel.isNotEmpty() && !rhsLabel.all { it.isDigit() }) {
+                        target.putIfAbsent(lhsId, rhsLabel.take(MAX_SNIPPET_CHARS))
+                    }
+                }
+            }
+        }
+        return sakuraAliases to keroAliases
     }
 
     internal fun decodeDictionaryBytes(bytes: ByteArray): String {
@@ -242,11 +401,14 @@ object GhostPersonaExtractor {
         }
     }
 
-    internal fun extractCandidateScripts(fileName: String, content: String): List<String> {
+    internal fun extractCandidateScripts(fileName: String, content: String): List<String> =
+        extractCandidateScriptsWithKind(fileName, content).first
+
+    private fun extractCandidateScriptsWithKind(fileName: String, content: String): Pair<List<String>, Boolean> {
         val ext = fileName.substringAfterLast('.', "").lowercase()
         val isSatori = ext == "sat" || SATORI_HEADER_LINE.containsMatchIn(content)
         if (isSatori) {
-            return extractSatoriScripts(content)
+            return extractSatoriScripts(content) to true
         }
 
         val results = mutableListOf<String>()
@@ -274,7 +436,7 @@ object GhostPersonaExtractor {
             }
         }
 
-        return results
+        return results to false
     }
 
     private fun extractSatoriScripts(content: String): List<String> {
@@ -292,12 +454,56 @@ object GhostPersonaExtractor {
             currentSpeaker = 0
         }
 
+        fun appendSatoriLineBody(text: String) {
+            var idx = 0
+            val len = text.length
+            while (idx < len) {
+                if (SakuraScriptText.isEscape(text, idx)) {
+                    block.append(text[idx]).append(text[idx + 1])
+                    idx += 2
+                    continue
+                }
+                val ch = text[idx]
+                if (ch == '\\' && idx + 1 < len) {
+                    val tag = text[idx + 1]
+                    if (tag == '0' || tag == 'h') {
+                        currentSpeaker = 0
+                    } else if (tag == '1' || tag == 'u') {
+                        currentSpeaker = 1
+                    }
+                    block.append(ch).append(tag)
+                    idx += 2
+                    continue
+                }
+                if (ch == '（' && isSatoriSurfaceAt(text, idx)) {
+                    val closeIdx = text.indexOf('）', idx + 1)
+                    block.append(text, idx, closeIdx + 1)
+                    idx = closeIdx + 1
+                    continue
+                }
+                if (ch == '：') {
+                    currentSpeaker = 1 - currentSpeaker
+                    block.append(if (currentSpeaker == 0) "\\0" else "\\1")
+                    idx++
+                    continue
+                }
+                block.append(ch)
+                idx++
+            }
+            block.append(' ')
+        }
+
         for (rawLine in content.split(Regex("\r\n|\n"))) {
-            val trimmed = rawLine.trim()
+            val trimmed = rawLine.trim { it.isWhitespace() }
             if (trimmed.startsWith("＃") || trimmed.startsWith("#") || trimmed.startsWith("//")) continue
             if (trimmed.startsWith("＊") || (trimmed.startsWith("*") && !trimmed.startsWith("*/"))) {
                 flushBlock()
                 inBlock = true
+                continue
+            }
+            if (trimmed.startsWith("＠")) {
+                flushBlock()
+                inBlock = false
                 continue
             }
             if (!inBlock) continue
@@ -307,7 +513,11 @@ object GhostPersonaExtractor {
                 }
                 continue
             }
-            if (trimmed.startsWith("＄") || trimmed.startsWith("＠") || trimmed.startsWith("＞")) {
+            if (
+                trimmed.startsWith("＄") ||
+                trimmed.startsWith("＞") ||
+                trimmed.startsWith("＿")
+            ) {
                 continue
             }
 
@@ -322,13 +532,14 @@ object GhostPersonaExtractor {
                 }
                 currentSpeaker = nextSpeaker
                 if (body.isNotEmpty()) {
-                    block.append(if (nextSpeaker == 0) "\\0" else "\\1").append(body).append(' ')
+                    block.append(if (nextSpeaker == 0) "\\0" else "\\1")
+                    appendSatoriLineBody(body)
                 }
             } else {
                 if (block.isEmpty() && !containsSakuraMarker(trimmed)) {
                     block.append("\\0")
                 }
-                block.append(trimmed).append(' ')
+                appendSatoriLineBody(trimmed)
             }
         }
         flushBlock()
@@ -436,21 +647,60 @@ object GhostPersonaExtractor {
     internal fun parseSakuraScriptToBeats(
         script: String,
         sakuraName: String = "",
-        keroName: String = ""
+        keroName: String = "",
+        isSatori: Boolean = false
     ): List<DialogueBeat> {
         val beats = mutableListOf<DialogueBeat>()
         var speaker = "sakura"
+        var sakuraSurface: Int? = null
+        var keroSurface: Int? = null
+        var beatSurface: Int? = null
         val current = StringBuilder()
+
+        fun activeSurface(): Int? = when (speaker) {
+            "sakura" -> sakuraSurface
+            "kero" -> keroSurface
+            else -> null
+        }
+
+        fun recordSurface(id: Int) {
+            if (id < 0) return
+            when (speaker) {
+                "sakura" -> {
+                    sakuraSurface = id
+                    if (current.isBlank()) beatSurface = id
+                }
+                "kero" -> {
+                    keroSurface = id
+                    if (current.isBlank()) beatSurface = id
+                }
+            }
+        }
 
         fun flushBeat() {
             val cleaned = current.toString().replace(WHITESPACE, " ").trim()
             current.clear()
-            if (cleaned.isEmpty()) return
+            if (cleaned.isEmpty() || speaker == "other") {
+                beatSurface = activeSurface()
+                return
+            }
             val last = beats.lastOrNull()
             if (last != null && last.speaker == speaker) {
-                beats[beats.lastIndex] = last.copy(text = "${last.text} $cleaned".replace(WHITESPACE, " ").trim())
+                beats[beats.lastIndex] = last.copy(
+                    text = "${last.text} $cleaned".replace(WHITESPACE, " ").trim(),
+                    surface = last.surface ?: beatSurface
+                )
             } else {
-                beats += DialogueBeat(speaker, cleaned)
+                beats += DialogueBeat(speaker, cleaned, beatSurface)
+            }
+            beatSurface = activeSurface()
+        }
+
+        fun switchSpeaker(nextSpeaker: String) {
+            if (speaker != nextSpeaker) {
+                flushBeat()
+                speaker = nextSpeaker
+                beatSurface = activeSurface()
             }
         }
 
@@ -463,6 +713,14 @@ object GhostPersonaExtractor {
                 continue
             }
             val ch = script[i]
+            if (isSatori && ch == '（') {
+                val parsed = parseSatoriSurfaceAt(script, i)
+                if (parsed != null) {
+                    recordSurface(parsed.first)
+                    i = parsed.second
+                    continue
+                }
+            }
             if (ch == '$' && i + 1 < len && (script[i + 1] == '{' || script[i + 1] == '(')) {
                 val close = if (script[i + 1] == '{') '}' else ')'
                 i = skipBalanced(script, i + 2, script[i + 1], close)
@@ -511,16 +769,15 @@ object GhostPersonaExtractor {
             if (i >= len) break
             val tag = script[i++]
             when (tag) {
-                '0', 'h' -> {
-                    if (speaker != "sakura") {
-                        flushBeat()
-                        speaker = "sakura"
-                    }
-                }
-                '1', 'u' -> {
-                    if (speaker != "kero") {
-                        flushBeat()
-                        speaker = "kero"
+                '0', 'h' -> switchSpeaker("sakura")
+                '1', 'u' -> switchSpeaker("kero")
+                'p' -> {
+                    val (pId, nextIdx) = readIntTagArgument(script, i)
+                    i = nextIdx
+                    when (pId) {
+                        0 -> switchSpeaker("sakura")
+                        1 -> switchSpeaker("kero")
+                        else -> switchSpeaker("other")
                     }
                 }
                 'n' -> {
@@ -537,7 +794,14 @@ object GhostPersonaExtractor {
                         }
                     }
                 }
-                's', 'i', 'w', 'b' -> {
+                's' -> {
+                    val (surfaceId, nextIdx) = readIntTagArgument(script, i)
+                    i = nextIdx
+                    if (surfaceId != null) {
+                        recordSurface(surfaceId)
+                    }
+                }
+                'i', 'w', 'b' -> {
                     if (i < len && script[i] == '[') {
                         i = skipBracketArgumentIfPresent(script, i)
                     } else if (i < len && script[i].isDigit()) {
@@ -555,6 +819,44 @@ object GhostPersonaExtractor {
         }
         flushBeat()
         return beats
+    }
+
+    private fun isSatoriSurfaceAt(script: String, start: Int): Boolean =
+        parseSatoriSurfaceAt(script, start) != null
+
+    private fun parseSatoriSurfaceAt(script: String, start: Int): Pair<Int, Int>? {
+        if (start >= script.length || script[start] != '（') return null
+        val digits = StringBuilder()
+        var j = start + 1
+        while (j < script.length) {
+            val c = script[j]
+            when (c) {
+                in '0'..'9' -> digits.append(c)
+                in '０'..'９' -> digits.append(('0'.code + (c.code - '０'.code)).toChar())
+                else -> break
+            }
+            j++
+        }
+        if (digits.isEmpty() || j >= script.length || script[j] != '）') return null
+        val id = digits.toString().toIntOrNull() ?: return null
+        return id to (j + 1)
+    }
+
+    private fun readIntTagArgument(script: String, start: Int): Pair<Int?, Int> {
+        if (start >= script.length) return null to start
+        if (script[start] == '[') {
+            val end = skipBracketArgumentIfPresent(script, start)
+            val raw = if (end > start + 1 && script[end - 1] == ']') {
+                script.substring(start + 1, end - 1).trim()
+            } else {
+                script.substring(start + 1, end).trim()
+            }
+            return raw.toIntOrNull() to end
+        }
+        if (script[start].isDigit()) {
+            return script[start].digitToInt() to (start + 1)
+        }
+        return null to start
     }
 
     private fun skipBalanced(script: String, start: Int, open: Char, close: Char): Int {
@@ -580,13 +882,16 @@ object GhostPersonaExtractor {
     private fun containsSakuraMarker(text: String): Boolean =
         SAKURA_MARKERS.any { it in text } || SAKURA_DIGIT_SURFACE.containsMatchIn(text)
 
-    private fun isUsableSample(beats: List<DialogueBeat>): Boolean {
+    private fun isCredibleBeat(beat: DialogueBeat, isSatori: Boolean): Boolean =
+        HAS_WORD_CHAR.containsMatchIn(beat.text) &&
+            !UNRESOLVED_EXPANSION.containsMatchIn(beat.text) &&
+            (!isSatori || !SATORI_UNRESOLVED_EXPANSION.containsMatchIn(beat.text))
+
+    private fun isUsableSample(beats: List<DialogueBeat>, isSatori: Boolean = false): Boolean {
         if (beats.isEmpty()) return false
         val totalChars = beats.sumOf { it.text.length }
         if (totalChars < MIN_SAMPLE_CHARS || totalChars > MAX_SAMPLE_CHARS) return false
-        return beats.all {
-            HAS_WORD_CHAR.containsMatchIn(it.text) && !UNRESOLVED_EXPANSION.containsMatchIn(it.text)
-        }
+        return beats.all { isCredibleBeat(it, isSatori) }
     }
 
     private fun deduplicateSamples(samples: List<DialogueSample>): List<DialogueSample> {
@@ -655,30 +960,92 @@ object GhostPersonaExtractor {
         return current
     }
 
-    private fun scanSurfacesFromDirectory(ghostDir: File): Set<Int> {
-        val shellDir = findRelativeFile(ghostDir, "shell/master")
-            ?: findRelativeFile(ghostDir, "shell")?.listFiles()?.firstOrNull { it.isDirectory }
-            ?: return emptySet()
+    private fun resolveShellDir(ghostDir: File): File? {
+        val masterDir = findRelativeFile(ghostDir, "shell/master")
+        if (masterDir != null && masterDir.isDirectory) return masterDir
+        return findRelativeFile(ghostDir, "shell")
+            ?.listFiles()
+            ?.filter { it.isDirectory }
+            ?.minByOrNull { it.name.lowercase() }
+    }
+
+    private fun resolveArchiveShellPrefix(relativePaths: List<String>): String? {
+        if (relativePaths.any { it.lowercase().startsWith("shell/master/") }) {
+            return "shell/master/"
+        }
+        val firstSubdir = relativePaths
+            .mapNotNull { path ->
+                val lower = path.lowercase()
+                if (lower.startsWith("shell/")) {
+                    val rest = lower.removePrefix("shell/")
+                    val slash = rest.indexOf('/')
+                    if (slash > 0) "shell/${rest.substring(0, slash + 1)}" else null
+                } else {
+                    null
+                }
+            }
+            .minOrNull()
+        return firstSubdir
+    }
+
+    private fun readSurfaceAliasFilesFromDirectory(shellDir: File?): List<ByteArray> {
+        if (shellDir == null || !shellDir.isDirectory) return emptyList()
+        return shellDir.listFiles().orEmpty()
+            .filter { it.isFile && it.name.lowercase() in SURFACE_ALIAS_FILENAMES }
+            .sortedBy { it.name.lowercase() }
+            .mapNotNull { file ->
+                try {
+                    ShellFiles.readAtMost(file, DICTIONARY_BYTE_LIMIT, "Surface file exceeds limit: ${file.name}")
+                } catch (e: IllegalArgumentException) {
+                    logger.warning("Skipping oversized surface file ${file.name}: ${e.message}")
+                    null
+                } catch (e: IOException) {
+                    logger.warning("Skipping unreadable surface file ${file.name}: ${e.message}")
+                    null
+                }
+            }
+    }
+
+    private fun readSurfaceAliasFilesFromArchive(
+        zip: ZipFile,
+        entries: List<Pair<org.apache.commons.compress.archivers.zip.ZipArchiveEntry, String>>,
+        shellPrefix: String?
+    ): List<ByteArray> {
+        if (shellPrefix == null) return emptyList()
+        val targets = entries.filter { (_, rel) ->
+            val lower = rel.lowercase()
+            lower.startsWith(shellPrefix) &&
+                '/' !in lower.removePrefix(shellPrefix) &&
+                lower.substringAfterLast('/') in SURFACE_ALIAS_FILENAMES
+        }
+        return targets.sortedBy { it.second.lowercase() }.mapNotNull { (entry, rel) ->
+            try {
+                zip.getInputStream(entry).use { input ->
+                    ShellFiles.readAtMost(input, DICTIONARY_BYTE_LIMIT, "Surface entry exceeds limit: $rel")
+                }
+            } catch (e: IllegalArgumentException) {
+                logger.warning("Skipping oversized surface entry $rel: ${e.message}")
+                null
+            } catch (e: IOException) {
+                logger.warning("Skipping unreadable surface entry $rel: ${e.message}")
+                null
+            }
+        }
+    }
+
+    private fun scanSurfacesFromDirectory(shellDir: File?): Set<Int> {
+        if (shellDir == null || !shellDir.isDirectory) return emptySet()
         return shellDir.listFiles().orEmpty()
             .filter { it.isFile }
             .mapNotNull { SurfaceFileName.id(it.name) }
             .toSortedSet()
     }
 
-    private fun scanSurfacesFromArchive(relativePaths: List<String>): Set<Int> {
-        val masterSurfaces = relativePaths.mapNotNull { path ->
-            val lower = path.lowercase()
-            if (lower.startsWith("shell/master/") && '/' !in path.removePrefix("shell/master/")) {
-                SurfaceFileName.id(path.substringAfterLast('/'))
-            } else {
-                null
-            }
-        }.toSortedSet()
-        if (masterSurfaces.isNotEmpty()) return masterSurfaces
-
+    private fun scanSurfacesFromArchive(relativePaths: List<String>, shellPrefix: String?): Set<Int> {
+        if (shellPrefix == null) return emptySet()
         return relativePaths.mapNotNull { path ->
             val lower = path.lowercase()
-            if (lower.startsWith("shell/")) {
+            if (lower.startsWith(shellPrefix) && '/' !in lower.removePrefix(shellPrefix)) {
                 SurfaceFileName.id(path.substringAfterLast('/'))
             } else {
                 null
