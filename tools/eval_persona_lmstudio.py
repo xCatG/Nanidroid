@@ -660,6 +660,16 @@ def extract_persona(ghost_path: Path, max_samples: int = 8) -> GhostPersonaProfi
     )
 
 
+DEFAULT_TOPICS: Tuple[str, ...] = (
+    "a craving for a snack or warm drink right now",
+    "the weather or season outside the window",
+    "reminding the user to stretch or take a short break",
+    "a small silly disagreement or harmless rumor between the two of them",
+    "noticing the time of day and what they feel like doing next",
+    "something curious they just noticed on the user's screen or desk",
+)
+
+
 def build_chat_payload(
     profile: GhostPersonaProfile,
     prompt_prefix: str,
@@ -668,6 +678,7 @@ def build_chat_payload(
     model: str,
     temperature: float,
     no_system: bool = False,
+    topic: Optional[str] = None,
 ) -> dict:
     recent_block = ""
     if recent_lines:
@@ -675,10 +686,12 @@ def build_chat_payload(
             "\n\nRecent lines to avoid repeating:\n"
             + "\n".join(f"- {line}" for line in recent_lines[-6:])
         )
+    topic_block = f" Topic seed: {topic}." if topic else ""
     user_prompt = (
         f"Generate idle banter turn #{turn_index + 1} between {profile.sakura_name} (sakura) "
-        f"and {profile.kero_name} (kero). Respond ONLY as JSON: "
-        '{"beats":[{"speaker":"sakura","text":"..."},{"speaker":"kero","text":"..."}]}'
+        f"and {profile.kero_name} (kero).{topic_block} "
+        "Address each other by character names in dialogue (never literally 'sakura' or 'kero'). "
+        'Respond ONLY as JSON: {"beats":[{"speaker":"sakura","text":"..."},{"speaker":"kero","text":"..."}]}'
         f"{recent_block}"
     )
     messages = (
@@ -765,9 +778,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--turns", type=int, default=5, help="Number of banter turns to generate")
     parser.add_argument("--max-samples", type=int, default=8, help="Max dialogue examples in prompt prefix")
     parser.add_argument("--temperature", type=float, default=0.8, help="Sampling temperature")
+    parser.add_argument("--topics", default=None, help="Pipe-separated custom topic seeds (e.g. 'tea|rain|sleep')")
+    parser.add_argument("--no-topics", action="store_true", help="Disable per-turn topic seeding")
     parser.add_argument("--no-system", action="store_true", help="Fold system prompt into user message")
     parser.add_argument("--dry-run", action="store_true", help="Print profile and JSON payload without HTTP calls")
     args = parser.parse_args(argv)
+
+    topics: List[str] = []
+    if not args.no_topics:
+        if args.topics:
+            topics = [t.strip() for t in args.topics.split("|") if t.strip()]
+        else:
+            topics = list(DEFAULT_TOPICS)
 
     profile = extract_persona(resolve_ghost_path(args.ghost, args.manifest), max_samples=args.max_samples)
     prompt_prefix = profile.to_prompt_prefix(max_samples=args.max_samples)
@@ -784,6 +806,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             model=args.model,
             temperature=args.temperature,
             no_system=args.no_system,
+            topic=topics[0] if topics else None,
         )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -793,6 +816,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     seen_normalized: Set[str] = set()
     duplicate_count = 0
     for turn in range(max(1, args.turns)):
+        topic = topics[turn % len(topics)] if topics else None
         payload = build_chat_payload(
             profile=profile,
             prompt_prefix=prompt_prefix,
@@ -801,6 +825,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             model=args.model,
             temperature=args.temperature,
             no_system=args.no_system,
+            topic=topic,
         )
         req = urllib.request.Request(
             endpoint,
@@ -818,7 +843,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         elapsed_ms = (time.monotonic() - start) * 1000.0
         beats = parse_generated_beats(content)
-        print(f"--- Turn {turn + 1} ({elapsed_ms:.0f} ms, {len(beats)} beats) ---")
+        topic_tag = f" [topic: {topic}]" if topic else ""
+        print(f"--- Turn {turn + 1}{topic_tag} ({elapsed_ms:.0f} ms, {len(beats)} beats) ---")
         for beat in beats:
             print(f"  [{beat.speaker}] {beat.text}")
             norm_key = beat.text.strip().lower()
