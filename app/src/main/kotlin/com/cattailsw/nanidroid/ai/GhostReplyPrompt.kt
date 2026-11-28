@@ -27,6 +27,10 @@ fun GhostPersonaProfile.buildReplyPrompt(
     val persona = buildString {
         appendLine("Ghost: $ghostName")
         appendLine("Speaking character: $speaker")
+        if (hasKero && scope != null && sakuraName != keroName) {
+            val companion = if (scope == "sakura") keroName else sakuraName
+            appendLine("Other character on stage: $companion")
+        }
         if (examples.isNotEmpty()) {
             appendLine("Voice examples (style only):")
             examples.forEach { appendLine(it) }

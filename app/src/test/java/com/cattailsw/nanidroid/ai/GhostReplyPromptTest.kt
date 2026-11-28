@@ -22,6 +22,7 @@ class GhostReplyPromptTest {
         val question = "Did you bring the watering can?"
         val prompt = profile.buildReplyPrompt(scene, question, "Willow")
         assertTrue(prompt.userMessage.contains("Speaking character: Willow"))
+        assertTrue(prompt.userMessage.contains("Other character on stage: Robin"))
         assertTrue(prompt.userMessage.contains("Hello."))
         assertFalse(prompt.userMessage.contains("Good morning."))
         assertTrue(prompt.userMessage.contains(scene))
