@@ -1,10 +1,10 @@
 package com.cattailsw.nanidroid.runtime
 
-class ScriptPlayer(private val script: String) {
+class ScriptPlayer(private val script: String, initialFrame: PlaybackFrame? = null) {
     private var cursor = 0
     private var speaker = 0
-    private var sakura = SpeakerFrame(0, true, "", false)
-    private var kero = SpeakerFrame(10, true, "", false)
+    private var sakura = blankSpeaker(initialFrame?.sakura, 0)
+    private var kero = blankSpeaker(initialFrame?.kero, 10)
     private var elapsed = 0L
     private var waitRemaining = 0L
     private var endPause = -1L
@@ -356,3 +356,6 @@ class ScriptPlayer(private val script: String) {
         private fun saturatingMultiply(a: Long, b: Long): Long = if (a > Long.MAX_VALUE / b) Long.MAX_VALUE else a * b
     }
 }
+
+private fun blankSpeaker(prior: SpeakerFrame?, defaultSurface: Int) =
+    SpeakerFrame(prior?.surfaceId ?: defaultSurface, prior?.visible ?: true, "", false)

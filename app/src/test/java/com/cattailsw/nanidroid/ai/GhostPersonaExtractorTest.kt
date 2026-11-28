@@ -147,10 +147,13 @@ class GhostPersonaExtractorTest {
 
         val profile = GhostPersonaExtractor.extractFromDirectory(ghostDir)
         assertEquals(2, profile.samples.size)
-        val firstBeats = profile.samples[0].beats
-        assertEquals("sakura", firstBeats[0].speaker)
-        assertEquals("kero", firstBeats[1].speaker)
-        assertEquals("sakura", firstBeats[2].speaker)
+        val beats = profile.samples.flatMap { it.beats }
+        fun speakerFor(text: String) = beats.single { text in it.text }.speaker
+        assertEquals("kero", speakerFor("おはよう"))
+        assertEquals("kero", speakerFor("ほんとだな"))
+        assertEquals("sakura", speakerFor("散歩でも"))
+        assertEquals("sakura", speakerFor("お茶でも"))
+        assertEquals("kero", speakerFor("渋いの"))
         val joined = profile.samples.flatMap { it.beats }.joinToString(" ") { it.text }
         assertTrue(joined.contains("おはよう"))
         assertTrue(joined.contains("お茶でも飲もうか"))
@@ -341,7 +344,7 @@ class GhostPersonaExtractorTest {
         File(ghostDir, "ghost/master/dic_satori.txt").writeText(
             """
             ＊OnBoot
-            （０）おはよう、今日も頑張ろうね。
+            ：（０）おはよう、今日も頑張ろうね。
             （５２）えっ、もうお昼！？
             	＿選択肢A
             　＿選択肢B

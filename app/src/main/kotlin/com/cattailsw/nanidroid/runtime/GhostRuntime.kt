@@ -1194,9 +1194,10 @@ class GhostRuntime(
         val active = sessionState as? SessionState.Active ?: return@withContext false
         val session = active.session
         if (session.id != sessionId || !resumed || active.prompt != null) return@withContext false
+        val stage = session.frame
         clearDialogue(session)
         session.queue.addLast(QueuedDialogue(script, null, deliveryEpoch()))
-        playNext(session)
+        playNext(session, stage)
         publish(session)
         true
     }
@@ -1235,12 +1236,12 @@ class GhostRuntime(
         if (session.player == null) playNext(session)
     }
 
-    private fun playNext(session: Session) {
+    private fun playNext(session: Session, initialFrame: PlaybackFrame? = null) {
         if (session.pendingInteraction()) return
         session.player = session.queue.removeFirstOrNull()?.let { queued ->
             session.dialogueVersion++
             session.playerDeliveryEpoch = queued.deliveryEpoch
-            ScriptPlayer(queued.script)
+            ScriptPlayer(queued.script, initialFrame)
         }
         if (session.player != null) session.playerStartedAt = elapsedRealtime()
         session.player?.advanceBy(0)?.let { acceptPlayback(session, it) }

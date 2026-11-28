@@ -442,7 +442,7 @@ object GhostPersonaExtractor {
     private fun extractSatoriScripts(content: String): List<String> {
         val scripts = mutableListOf<String>()
         var inBlock = false
-        var currentSpeaker = 0
+        var currentSpeaker = 1
         val block = StringBuilder()
 
         fun flushBlock() {
@@ -451,7 +451,7 @@ object GhostPersonaExtractor {
                 scripts += built
             }
             block.clear()
-            currentSpeaker = 0
+            currentSpeaker = 1
         }
 
         fun appendSatoriLineBody(text: String) {
@@ -528,16 +528,16 @@ object GhostPersonaExtractor {
                 val nextSpeaker = when (explicit) {
                     "0" -> 0
                     "1" -> 1
-                    else -> if (block.isEmpty()) 0 else 1 - currentSpeaker
+                    else -> 1 - currentSpeaker
                 }
                 currentSpeaker = nextSpeaker
+                block.append(if (nextSpeaker == 0) "\\0" else "\\1")
                 if (body.isNotEmpty()) {
-                    block.append(if (nextSpeaker == 0) "\\0" else "\\1")
                     appendSatoriLineBody(body)
                 }
             } else {
-                if (block.isEmpty() && !containsSakuraMarker(trimmed)) {
-                    block.append("\\0")
+                if (block.isEmpty()) {
+                    block.append("\\1")
                 }
                 appendSatoriLineBody(trimmed)
             }

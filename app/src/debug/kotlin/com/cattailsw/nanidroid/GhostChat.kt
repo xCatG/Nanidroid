@@ -1,7 +1,9 @@
 package com.cattailsw.nanidroid
 
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,11 +47,12 @@ internal fun nanoRequest(system: String, prefix: String, message: String, tokens
 private suspend fun generateGhostReply(
     persona: GhostPersonaProfile,
     user: String,
+    speaker: String,
     history: List<GhostReplyTurn>
 ): NanoCallResult<String> = withSharedNanoFastModel { model ->
     suspend fun generate(examples: Int): String {
         val prompt = persona.buildReplyPrompt(
-            "Use the visitor's language unless they request another.", user,
+            "Use the visitor's language unless they request another.", user, speaker,
             history = history, voiceExampleLimit = examples
         )
         val request = nanoRequest(prompt.systemInstruction, "", prompt.userMessage, 96)
@@ -77,6 +80,8 @@ internal fun ghostChatAction(state: StageState, runtime: GhostRuntime): (() -> U
                 GhostPersonaExtractor.extractFromDirectory(checkNotNull(runtime.activeGhostRoot(session)))
             }.also { profile = it }
         }
+        var partner by remember { mutableStateOf(false) }
+        val speaker = if (partner) ready.keroName else ready.sakuraName
         var editing by remember { mutableStateOf(false) }
         var draft by remember { mutableStateOf("") }
         var submitted by remember { mutableStateOf<String?>(null) }
@@ -105,20 +110,28 @@ internal fun ghostChatAction(state: StageState, runtime: GhostRuntime): (() -> U
                     editing = false
                     if (it.isNotBlank()) submitted = it
                 },
-                onCancel = { editing = false }
+                onCancel = { editing = false },
+                speakerOptions = {
+                    if (profile?.hasKero == true) {
+                        Row {
+                            FilterChip(!partner, { partner = false }, { Text(ready.sakuraName) })
+                            FilterChip(partner, { partner = true }, { Text(ready.keroName) })
+                        }
+                    }
+                }
             )
         }
         submitted?.let { user ->
             AlertDialog(
                 onDismissRequest = { submitted = null },
-                title = { Text(ready.sakuraName) },
+                title = { Text(speaker) },
                 text = { CircularProgressIndicator() },
                 confirmButton = { TextButton(onClick = { submitted = null }) { Text("Cancel") } }
             )
             LaunchedEffect(user) {
                 try {
                     val persona = activeProfile()
-                    val response = generateGhostReply(persona, user, history)
+                    val response = generateGhostReply(persona, user, speaker, history)
                     when (response) {
                         is NanoCallResult.Ready -> {
                             val line = response.value
@@ -126,11 +139,13 @@ internal fun ghostChatAction(state: StageState, runtime: GhostRuntime): (() -> U
                                 val expression = persona.sakuraSurfaces.firstOrNull { hint ->
                                     hint.sampleText?.lastOrNull() == sentence.lastOrNull()
                                 }?.id
-                                DialogueBeat("sakura", sentence, expression)
+                                DialogueBeat(if (partner) "kero" else "sakura", sentence, expression)
                             }
-                            val script = compileConversationToSakuraScript(beats, persona)
+                            val script = compileConversationToSakuraScript(
+                                beats, persona, preserveStageSurfaces = persona.hasKero
+                            )
                             if (runtime.playConversation(session, script)) {
-                                history += GhostReplyTurn(user, persona.sakuraName, line)
+                                history += GhostReplyTurn(user, speaker, line)
                                 if (history.size > 3) history.removeAt(0)
                             }
                         }
@@ -153,6 +168,7 @@ internal fun ghostChatAction(state: StageState, runtime: GhostRuntime): (() -> U
             )
         }
         val open: () -> Unit = {
+            partner = profile?.hasKero == true && history.lastOrNull()?.speaker == ready.sakuraName
             draft = ""
             editing = true
         }

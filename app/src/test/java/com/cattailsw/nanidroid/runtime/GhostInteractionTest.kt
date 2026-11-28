@@ -1004,4 +1004,24 @@ class GhostInteractionTest {
         assertEquals(afterClick.dialogueToken,
             runtime.ready.dialogueToken)
     }
+
+    @Test fun partnerChatKeepsLiveSurfacesAndSubsequentTimerDialoguePlays() = runTest {
+        var ticks = 0
+        val engine = Engine { event ->
+            when {
+                event.id == "OnFirstBoot" -> ShioriReply(200, "\\0\\s[32]\\1\\s[47]\\e")
+                event.id == "OnSecondChange" && ++ticks == 3 -> ShioriReply(200, "\\0\\_qNative talk\\e")
+                else -> ShioriReply(204)
+            }
+        }
+        val runtime = started(engine)
+        val session = runtime.ready.dialogueToken!!.sessionId
+        assertTrue(runtime.playConversation(session, "\\1\\_qPartner reply\\_w[1200]\\e"))
+        val frame = runtime.ready.frame
+        assertEquals(32, frame.sakura.surfaceId)
+        assertEquals(47, frame.kero.surfaceId)
+        assertEquals("Partner reply", frame.kero.text)
+        advanceTimeBy(3100); runCurrent()
+        assertEquals("Native talk", runtime.ready.frame.sakura.text)
+    }
 }
