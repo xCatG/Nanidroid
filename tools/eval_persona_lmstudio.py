@@ -824,7 +824,7 @@ def parse_sakurascript_to_beats(
 
 def is_dictionary_candidate(filename: str) -> bool:
     lower = filename.lower()
-    if lower in SKIPPED_FILENAMES or lower.startswith(SKIPPED_PREFIXES) or lower.endswith("_savedata.txt"):
+    if lower in SKIPPED_FILENAMES or lower.startswith(SKIPPED_PREFIXES) or lower.endswith(("_savedata.txt", "_savedata.sat")):
         return False
     return Path(lower).suffix in ALLOWED_DICT_EXTENSIONS
 

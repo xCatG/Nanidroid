@@ -44,6 +44,27 @@ Compose wrong-thread/keyboard failures remain accepted unresolved risks.
 
 ## Build and test
 
+### Iterate on ghost replies with a USB-connected phone
+
+With the debug Nano bridge running on the phone, forward its port with
+`adb -s SERIAL forward tcp:18080 tcp:18080`. Prepare a private UTF-8 JSONL file
+with one request per line, for example:
+
+```json
+{"archive":"example.nar","context":"Robin is meeting the visitor for the first time.","user":"What should I call you?"}
+```
+
+Run `./gradlew :app:evalGhostReplies --args='cases.jsonl replies.jsonl'` from the
+repository root (use `gradlew.bat` on Windows). The JVM reads each NAR, uses the
+app's Kotlin persona extractor and reply builder, and calls Gemini Nano on the
+phone. Relative archive paths resolve beside the input file. Optional fields are
+`speaker` (defaults to the descriptor's Sakura name), `sha256` (a fixture ID),
+and `history` (completed turns with `user`, `speaker`, and `reply` strings).
+Use a new output filename for each run. Output includes the actual prompt,
+sample dialogue, model reply and request latency; keep private runs outside Git.
+
+### Android build
+
 Use JDK 17, Android SDK platform 37, NDK 28.2.13676358 and CMake 3.22.1.
 Configure the SDK through your local environment or an untracked `local.properties`.
 The committed wrapper pins Gradle 9.3.1 and its distribution checksum.

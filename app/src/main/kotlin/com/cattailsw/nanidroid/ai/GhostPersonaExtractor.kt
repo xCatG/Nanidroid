@@ -946,7 +946,7 @@ object GhostPersonaExtractor {
         val lower = fileName.lowercase()
         if (lower in SKIPPED_FILENAMES) return false
         if (SKIPPED_PREFIXES.any { lower.startsWith(it) }) return false
-        if (lower.endsWith("_savedata.txt")) return false
+        if (lower.endsWith("_savedata.txt") || lower.endsWith("_savedata.sat")) return false
         val ext = lower.substringAfterLast('.', "")
         return ext in ALLOWED_DICT_EXTENSIONS
     }

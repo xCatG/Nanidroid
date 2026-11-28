@@ -81,19 +81,28 @@ dependencies {
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
 
-  // Local tests: jUnit, coroutines, Android runner
-  testImplementation(libs.junit)
-  testImplementation(libs.kotlinx.coroutines.test)
+    // Local JVM tests and the Nano evaluation runner
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.gson)
 
-  // Instrumented tests: jUnit rules and runners
-  androidTestImplementation(libs.androidx.test.core)
-  androidTestImplementation(libs.androidx.test.ext.junit)
-  androidTestImplementation(libs.androidx.test.runner)
-  androidTestImplementation(libs.androidx.test.espresso.core)
-
+    // Instrumented tests: jUnit rules and runners
+    androidTestImplementation(libs.androidx.test.core)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.espresso.core)
 }
 
 ktlint {
   // Existing violations are grandfathered; only new ones fail. Regenerate with ktlintGenerateBaseline.
   baseline.set(file("config/ktlint/baseline.xml"))
+}
+
+tasks.register<JavaExec>("evalGhostReplies") {
+    group = "verification"
+    description = "Build ghost prompts on the JVM and send them to the USB-forwarded Nano bridge"
+    val unitTests = tasks.named<Test>("testDebugUnitTest").get()
+    classpath = unitTests.classpath
+    mainClass.set("com.cattailsw.nanidroid.ai.GhostReplyEvalKt")
+    workingDir = rootDir
 }

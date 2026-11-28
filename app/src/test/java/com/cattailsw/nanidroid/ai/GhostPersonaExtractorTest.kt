@@ -254,6 +254,7 @@ class GhostPersonaExtractorTest {
                 )
             )
             addEntry("shell/master/surface0000.png", byteArrayOf(0))
+            addEntry("ghost/master/satori_savedata.sat", "＊Saved\n：Private saved line.\n".toByteArray())
         }
 
         val profile = GhostPersonaExtractor.extractFromArchive(nar)
