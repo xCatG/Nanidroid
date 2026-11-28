@@ -54,7 +54,7 @@ class SurfaceImageLoaderTest {
         source.setPixel(1, 0, Color.argb(128, 254, 0, 221))
         surface.outputStream().use { source.compress(Bitmap.CompressFormat.PNG, 100, it) }
 
-        val bitmap = runBlocking { CachedSurfaceImageLoader().load(surface) }.asAndroidBitmap()
+        val bitmap = runBlocking { CachedSurfaceImageLoader(keyOpaqueRgba = true).load(surface) }.asAndroidBitmap()
         assertEquals(255, Color.alpha(bitmap.getPixel(0, 0)))
         assertEquals(128, Color.alpha(bitmap.getPixel(1, 0)))
     }
@@ -113,5 +113,17 @@ class SurfaceImageLoaderTest {
             update(data)
             output.writeInt(value.toInt())
         }
+    }
+
+    @Test fun debugLoaderKeysFullyOpaqueRgbaOverlay() = withImages { directory ->
+        val surface = File(directory, "mouth.png")
+        val source = Bitmap.createBitmap(2, 1, Bitmap.Config.ARGB_8888)
+        source.setPixel(0, 0, Color.BLUE)
+        source.setPixel(1, 0, Color.RED)
+        surface.outputStream().use { source.compress(Bitmap.CompressFormat.PNG, 100, it) }
+
+        val image = runBlocking { CachedSurfaceImageLoader(keyOpaqueRgba = true).load(surface) }.asAndroidBitmap()
+        assertEquals(0, Color.alpha(image.getPixel(0, 0)))
+        assertEquals(Color.RED, image.getPixel(1, 0))
     }
 }

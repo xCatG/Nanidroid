@@ -14,7 +14,7 @@ fun interface SurfaceImageLoader {
     suspend fun load(file: File): ImageBitmap
 }
 
-class CachedSurfaceImageLoader : SurfaceImageLoader {
+class CachedSurfaceImageLoader(private val keyOpaqueRgba: Boolean = false) : SurfaceImageLoader {
     private val cache = mutableMapOf<String, ImageBitmap>()
 
     override suspend fun load(file: File): ImageBitmap = withContext(Dispatchers.IO) {
@@ -44,14 +44,19 @@ class CachedSurfaceImageLoader : SurfaceImageLoader {
                     }
                     Bitmap.createBitmap(pixels, bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888).asImageBitmap()
                 }
-                !bitmap.hasAlpha() -> {
+                !bitmap.hasAlpha() || keyOpaqueRgba -> {
                     val pixels = IntArray(bitmap.width * bitmap.height)
                     bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                    val key = pixels[0] and 0xffffff
-                    for (index in pixels.indices) {
-                        if (pixels[index] and 0xffffff == key) pixels[index] = 0
+                    if (bitmap.hasAlpha() && pixels.any { Color.alpha(it) < 255 }) {
+                        bitmap.asImageBitmap()
+                    } else {
+                        val key = pixels[0] and 0xffffff
+                        for (index in pixels.indices) {
+                            if (pixels[index] and 0xffffff == key) pixels[index] = 0
+                        }
+                        Bitmap.createBitmap(pixels, bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+                            .asImageBitmap()
                     }
-                    Bitmap.createBitmap(pixels, bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888).asImageBitmap()
                 }
                 else -> bitmap.asImageBitmap()
             }

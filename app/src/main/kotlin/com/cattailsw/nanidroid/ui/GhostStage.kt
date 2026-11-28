@@ -205,6 +205,7 @@ fun GhostStage(
         ) -> Unit
     )? = null,
     interactionActive: Boolean = true,
+    onChat: (() -> Unit)? = null,
     versionName: String = "Unknown",
     notices: List<Notice> = emptyList(),
     onClaimHostUiRequest: (Long) -> HostUiCommand? = { null }
@@ -306,6 +307,7 @@ fun GhostStage(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (debugBuild && onChat != null) StageControlButton("Chat with Ghost", onClick = onChat)
                     if (debugBuild) StageControlButton(
                         boundsLabel,
                         onClick = { showTouchBounds = !showTouchBounds },

@@ -1182,6 +1182,25 @@ class GhostRuntime(
     private fun sameActive(session: Session): Boolean =
         (sessionState as? SessionState.Active)?.session?.id == session.id
 
+    internal suspend fun activeGhostRoot(sessionId: Long): File? = withContext(scope.coroutineContext) {
+        (sessionState as? SessionState.Active)?.session?.takeIf { it.id == sessionId }
+            ?.ghost?.shellDirectory?.parentFile?.parentFile
+    }
+
+    internal suspend fun playConversation(
+        sessionId: Long,
+        script: String
+    ): Boolean = withContext(scope.coroutineContext) {
+        val active = sessionState as? SessionState.Active ?: return@withContext false
+        val session = active.session
+        if (session.id != sessionId || !resumed || active.prompt != null) return@withContext false
+        clearDialogue(session)
+        session.queue.addLast(QueuedDialogue(script, null, deliveryEpoch()))
+        playNext(session)
+        publish(session)
+        true
+    }
+
     private fun clearDialogue(session: Session) {
         clearMoveSubmissions()
         session.clearPendingMoves()

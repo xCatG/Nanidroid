@@ -8,6 +8,7 @@ import com.cattailsw.nanidroid.data.PreferencesLastGhostStore
 import com.cattailsw.nanidroid.engine.BuiltInShiori
 import com.cattailsw.nanidroid.engine.NativeShioriHost
 import com.cattailsw.nanidroid.ghost.BundledGhostRepository
+import com.cattailsw.nanidroid.ghost.CachedSurfaceImageLoader
 import com.cattailsw.nanidroid.ghost.InstalledGhostRepository
 import com.cattailsw.nanidroid.install.GhostImporter
 import com.cattailsw.nanidroid.install.ImportAttemptStore
@@ -24,6 +25,9 @@ import kotlinx.coroutines.withContext
 
 class NanidroidApplication : Application() {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val imageLoader by lazy {
+        CachedSurfaceImageLoader(keyOpaqueRgba = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
+    }
     val ghostImporter: GhostImporter by lazy { GhostImporter(filesDir) }
     override fun onCreate() {
         super.onCreate()

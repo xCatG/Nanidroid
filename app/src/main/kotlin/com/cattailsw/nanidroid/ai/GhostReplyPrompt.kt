@@ -3,14 +3,15 @@ package com.cattailsw.nanidroid.ai
 /** A completed interaction. Only actual user input and accepted dialogue belong here. */
 data class GhostReplyTurn(val user: String, val speaker: String, val reply: String)
 
-data class GhostReplyPrompt(val systemInstruction: String, val userMessage: String)
+data class GhostReplyPrompt(val systemInstruction: String, val userMessage: String, val personaPrefix: String = "")
 
 /** Builds one spoken reply for the active character. Scene and cast come from the caller. */
 fun GhostPersonaProfile.buildReplyPrompt(
     scene: String,
     user: String,
     speaker: String = sakuraName,
-    history: List<GhostReplyTurn> = emptyList()
+    history: List<GhostReplyTurn> = emptyList(),
+    voiceExampleLimit: Int = 2
 ): GhostReplyPrompt {
     require(speaker.isNotBlank() && user.isNotBlank()) { "A speaker and a user message are required" }
     val scope = when (speaker) {
@@ -22,14 +23,17 @@ fun GhostPersonaProfile.buildReplyPrompt(
         .filter { it.speaker == scope }
         .map { it.text }
         .filter { it.length in 1..100 }
-        .distinct().take(2).toList()
-    val context = buildString {
+        .distinct().take(voiceExampleLimit).toList()
+    val persona = buildString {
         appendLine("Ghost: $ghostName")
         appendLine("Speaking character: $speaker")
         if (examples.isNotEmpty()) {
             appendLine("Voice examples (style only):")
             examples.forEach { appendLine(it) }
         }
+    }
+    val context = buildString {
+        append(persona)
         if (scene.isNotBlank()) appendLine("Current scene: $scene")
         for (turn in history.takeLast(3)) {
             appendLine("Earlier user: ${turn.user}")
@@ -43,6 +47,7 @@ fun GhostPersonaProfile.buildReplyPrompt(
             "If the facts already answer the question, give that answer instead of asking it back. " +
             "Respect corrections and distinguish the user from other characters. " +
             "When a necessary fact is unknown, ask for it. Do not invent the user's words.",
-        userMessage = context
+        userMessage = context,
+        personaPrefix = persona
     )
 }

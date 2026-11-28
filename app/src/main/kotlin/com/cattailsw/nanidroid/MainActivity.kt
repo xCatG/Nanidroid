@@ -21,7 +21,6 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.lifecycleScope
-import com.cattailsw.nanidroid.ghost.CachedSurfaceImageLoader
 import com.cattailsw.nanidroid.runtime.StageState
 import com.cattailsw.nanidroid.ui.BalloonLinks
 import com.cattailsw.nanidroid.ui.GhostStage
@@ -74,6 +73,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        val app = application as NanidroidApplication
         enableEdgeToEdge()
         lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
@@ -101,7 +101,8 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect((state as? StageState.Ready)?.dialogueToken) { linkError = null }
             NanidroidTheme {
                 GhostStage(
-                    state = state, imageLoader = imageLoader,
+                    state = state, imageLoader = app.imageLoader,
+                    onChat = ghostChatAction(state, app.runtime),
                     onClaimHostUiRequest = viewModel::claimHostUiRequest,
                     versionName = installedVersionName,
                     notices = loadedNotices.value,
@@ -147,9 +148,5 @@ class MainActivity : ComponentActivity() {
         viewModel.setImportActivityStarted(importHost, false)
         if (!isChangingConfigurations) viewModel.cancelRunningOnStop()
         super.onStop()
-    }
-
-    private companion object {
-        val imageLoader = CachedSurfaceImageLoader()
     }
 }

@@ -81,6 +81,8 @@ dependencies {
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
 
+    debugImplementation(libs.mlkit.genai.prompt)
+
     // Local JVM tests and the Nano evaluation runner
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
@@ -94,8 +96,14 @@ dependencies {
 }
 
 ktlint {
-  // Existing violations are grandfathered; only new ones fail. Regenerate with ktlintGenerateBaseline.
-  baseline.set(file("config/ktlint/baseline.xml"))
+    // Existing violations are grandfathered; only new ones fail. Regenerate with ktlintGenerateBaseline.
+    baseline.set(file("config/ktlint/baseline.xml"))
+}
+
+if (providers.gradleProperty("nanoSpikeSideBySide").isPresent) {
+    android.buildTypes.named("debug") {
+        applicationIdSuffix = ".nanospike"
+    }
 }
 
 tasks.register<JavaExec>("evalGhostReplies") {

@@ -36,11 +36,15 @@ fun main(args: Array<String>) {
                         val turn = entry.asJsonObject
                         GhostReplyTurn(turn.text("user"), turn.text("speaker"), turn.text("reply"))
                     }.orEmpty()
-                    val prompt = profile.buildReplyPrompt(item.text("context"), item.text("user"), speaker, history)
+                    val limit = item.get("voiceExampleLimit")?.asInt ?: 2
+                    val prompt = profile.buildReplyPrompt(
+                        item.text("context"), item.text("user"), speaker, history, limit
+                    )
                     val started = TimeSource.Monotonic.markNow()
-                    val reply = generateReply(prompt)
+                    val reply = generateReply(prompt, item.get("cachedPrefix")?.asBoolean == true)
                     val result = JsonObject().apply {
                         item.get("sha256")?.let { add("sha256", it) }
+                        addProperty("voiceExampleLimit", limit)
                         addProperty("ghost", profile.ghostName)
                         addProperty("speaker", speaker)
                         addProperty("system", prompt.systemInstruction)
@@ -60,16 +64,18 @@ fun main(args: Array<String>) {
 
 private fun JsonObject.text(key: String): String = requireNotNull(get(key)) { "Missing field: $key" }.asString
 
-private fun generateReply(prompt: GhostReplyPrompt): String {
-    val payload = mapOf(
+private fun generateReply(prompt: GhostReplyPrompt, cachedPrefix: Boolean): String {
+    val user = if (cachedPrefix) prompt.userMessage.removePrefix(prompt.personaPrefix) else prompt.userMessage
+    val payload = mutableMapOf(
         "model" to "gemini-nano",
         "temperature" to 0,
         "max_tokens" to 192,
         "messages" to listOf(
             mapOf("role" to "system", "content" to prompt.systemInstruction),
-            mapOf("role" to "user", "content" to prompt.userMessage)
+            mapOf("role" to "user", "content" to user)
         )
     )
+    if (cachedPrefix) payload["persona_prefix"] = prompt.personaPrefix
     val connection = URI("http://127.0.0.1:18080/v1/chat/completions").toURL().openConnection() as HttpURLConnection
     try {
         connection.requestMethod = "POST"
