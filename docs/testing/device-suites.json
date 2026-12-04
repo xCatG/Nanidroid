@@ -146,6 +146,38 @@
       "reason": "Session change dismisses old assistant tools; imported ghost stage controls remain available"
     },
     {
+      "class": "com.cattailsw.nanidroid.ManageSpaceActivityTest",
+      "method": "coldLaunchShowsBundledWithoutRemoveAndCancelsImportedRemoval",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ManageSpaceActivityTest",
+      "method": "manifestDeclaresNonExportedManageSpaceActivity",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ManageSpaceActivityTest",
+      "method": "removingNonSelectedGhostDeletesFilesAndPreservesOtherInstalls",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ManageSpaceActivityTest",
+      "method": "removingSelectedGhostFallsBackToBundledAndPreservesOtherInstalls",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
       "class": "com.cattailsw.nanidroid.StartupRecoveryTest",
       "method": "failedRecoveryDoesNotPreventReadingPublishedGhost",
       "suite": "self-contained",
@@ -156,6 +188,14 @@
     {
       "class": "com.cattailsw.nanidroid.StartupRecoveryTest",
       "method": "startupRemovesAbandonedImportWithoutTouchingPublishedGhost",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.StartupRecoveryTest",
+      "method": "startupSweepsInterruptedRemovalWithoutTouchingPublishedGhost",
       "suite": "self-contained",
       "requiredArguments": [],
       "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
@@ -1180,6 +1220,38 @@
     {
       "class": "com.cattailsw.nanidroid.ui.GhostStageTest",
       "method": "nonstandardShellSurfaceIdsStillRenderBothCharacters",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ui.ManageSpaceUiTest",
+      "method": "confirmationDialogShowsSavesPreservationAndCancelAndConfirm",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ui.ManageSpaceUiTest",
+      "method": "keepScreenOnEnabledOnlyDuringImporting",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ui.ManageSpaceUiTest",
+      "method": "listRendersFormattedSizesAndBadges",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ui.ManageSpaceUiTest",
+      "method": "localizedResourcesLoadForEnglishJapaneseAndTraditionalChinese",
       "suite": "self-contained",
       "requiredArguments": [],
       "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
