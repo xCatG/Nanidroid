@@ -26,26 +26,28 @@ class ImportPickerController(
     val interrupted: StateFlow<Boolean> = mutableInterrupted
     val foreignBusy: Boolean
         get() = coordinator?.state?.value?.let { it.origin != null && it.origin != origin } == true
-    private val mutableState = MutableStateFlow<ImportState>(ownedState())
+    private val mutableState = MutableStateFlow<ImportState>(originState())
     val state: StateFlow<ImportState> = mutableState
 
-    private fun ownedState(): ImportState =
+    private fun originState(): ImportState =
         coordinator?.state?.value?.takeIf { it.origin == origin } ?: ImportState.Idle
+
+    private val restoreLock = Mutex()
+    private var restored = false
+    private var ownedAttemptId: String? = null
+    private var accepting = false
+    private val activityStarted = MutableStateFlow(false)
+    private var activeImportHost: Any? = null
 
     init {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             coordinator?.state?.collect { current ->
-                val owned = current.takeIf { it.origin == origin } ?: ImportState.Idle
-                mutableState.value = owned
-                if (restored) rememberAttempt(owned)
+                val visible = current.takeIf { it.origin == origin } ?: ImportState.Idle
+                if (restored) rememberOwnedAttempt(visible)
+                mutableState.value = visible
             }
         }
     }
-    private val restoreLock = Mutex()
-    private var restored = false
-    private var accepting = false
-    private val activityStarted = MutableStateFlow(false)
-    private var activeImportHost: Any? = null
 
     fun onActivityStart(host: Any) {
         setActivityStarted(host, true)
@@ -73,9 +75,10 @@ class ImportPickerController(
         if (restored) return@withLock
         val id = saved.get<String>("import_attempt_id")
         val phase = saved.get<String>("import_phase")
-        val live = ownedState()
+        val live = originState()
         if (id != null && live.attemptId == id) {
             // Rotation retains the application-owned attempt, including completed prompts.
+            ownedAttemptId = id
         } else if (id != null && phase == "picking" &&
             try { attempts?.wasConsumed(id) } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -83,18 +86,20 @@ class ImportPickerController(
             coordinator?.restorePicking(id, origin) == true
         ) {
             // This is the first copy after a picker outlived the process.
+            ownedAttemptId = id
         } else if (id != null) {
             clearSaved()
             // A completed result was already presented; only unfinished attempts are reported.
             if (phase != "completed") mutableInterrupted.value = true
         }
         restored = true
-        rememberAttempt(ownedState())
+        rememberOwnedAttempt(originState())
     }
 
     fun beginPicking(): String? {
         if (!restored) return null
         val id = coordinator?.beginPicking(origin) ?: return null
+        ownedAttemptId = id
         mutableInterrupted.value = false
         saveAttempt(id, "picking")
         return id
@@ -116,7 +121,7 @@ class ImportPickerController(
     ) {
         restoreAttempt()
         val coordinator = coordinator ?: return
-        val id = saved.get<String>("import_attempt_id") ?: return
+        val id = ownedAttemptId ?: return
         if (coordinator.state.value != ImportState.Picking(id, origin) || accepting) return
         accepting = true
         try {
@@ -145,7 +150,7 @@ class ImportPickerController(
     }
 
     fun cancelImport() {
-        val running = ownedState() as? ImportState.Running ?: return
+        val running = originState() as? ImportState.Running ?: return
         coordinator?.cancelBeforePublication(running.attemptId, origin)
     }
 
@@ -157,14 +162,28 @@ class ImportPickerController(
         mutableInterrupted.value = false
     }
 
-    fun cancelRunningOnStop() = cancelImport()
+    fun cancelRunningOnStop() {
+        val id = ownedAttemptId ?: return
+        coordinator?.cancelBeforePublication(id, origin)
+    }
 
-    private fun rememberAttempt(state: ImportState) {
+    fun abandonOwnedPicking() {
+        val id = ownedAttemptId ?: return
+        coordinator?.abandonPicking(id, origin)
+    }
+
+    private fun rememberOwnedAttempt(state: ImportState) {
+        val id = ownedAttemptId ?: return
+        if (state.attemptId != id) {
+            ownedAttemptId = null
+            clearSaved()
+            return
+        }
         when (state) {
-            is ImportState.Picking -> saveAttempt(state.attemptId, "picking")
-            is ImportState.Running -> saveAttempt(state.attemptId, "running")
-            is ImportState.Completed -> saveAttempt(state.attemptId, "completed")
-            ImportState.Idle -> clearSaved()
+            is ImportState.Picking -> saveAttempt(id, "picking")
+            is ImportState.Running -> saveAttempt(id, "running")
+            is ImportState.Completed -> saveAttempt(id, "completed")
+            ImportState.Idle -> Unit
         }
     }
 
