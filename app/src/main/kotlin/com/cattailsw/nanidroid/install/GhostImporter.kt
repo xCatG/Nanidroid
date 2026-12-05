@@ -1,6 +1,8 @@
 package com.cattailsw.nanidroid.install
 
 import com.cattailsw.nanidroid.ghost.InstalledGhostRepository
+import com.cattailsw.nanidroid.runtime.BUNDLED_GHOST_ID
+import com.cattailsw.nanidroid.space.GhostStorageNamespace
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -22,7 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** The application-owned lock spans recovery, the final collision check and publication. */
+/** Serializes import attempts and shares the installed directory namespace with removal. */
 class GhostImporter(
     private val filesDir: File,
     private val reader: NarArchiveReader = NarArchiveReader(),
@@ -33,7 +35,7 @@ class GhostImporter(
     internal val writeSourceChunk: (OutputStream, ByteArray, Int) -> Unit = { output, bytes, count ->
         output.write(bytes, 0, count)
     },
-    private val namespaceLock: Mutex = Mutex(),
+    private val namespace: GhostStorageNamespace = GhostStorageNamespace(),
     private val awaitRecovery: suspend () -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
@@ -64,7 +66,7 @@ class GhostImporter(
                 currentCoroutineContext().ensureActive()
                 val metadata = withContext(ioDispatcher) { reader.inspect(source) { job?.ensureActive() } }
                 validateId(metadata.directoryId)
-                if (metadata.directoryId.equals("nanidroid", ignoreCase = true) ||
+                if (metadata.directoryId.equals(BUNDLED_GHOST_ID, ignoreCase = true) ||
                     withContext(ioDispatcher) { collision(metadata.directoryId) }
                 ) {
                     outcome = ImportOutcome.Refused(metadata.directoryId)
@@ -79,7 +81,7 @@ class GhostImporter(
                         InstalledGhostRepository(tree, limits.ghostDescriptorBytes).validate(metadata.directoryId)
                     }
                     currentCoroutineContext().ensureActive()
-                    outcome = namespaceLock.withLock {
+                    outcome = namespace.mutex.withLock {
                         withContext(ioDispatcher) {
                             prepareGhostRoot()
                             if (collision(metadata.directoryId)) ImportOutcome.Refused(metadata.directoryId)
@@ -90,6 +92,7 @@ class GhostImporter(
                                 else try {
                                     job?.ensureActive()
                                     Files.move(candidate.toPath(), ghostRoot.resolve(metadata.directoryId).toPath())
+                                    namespace.invalidate(metadata.directoryId)
                                     committedId = metadata.directoryId
                                     ImportOutcome.Installed(metadata.directoryId)
                                 } catch (_: FileAlreadyExistsException) {
@@ -166,6 +169,7 @@ class GhostImporter(
     }
 
     private fun collision(id: String): Boolean {
+        if (namespace.hasPendingReconciliation(id)) return true
         prepareGhostRoot()
         Files.newDirectoryStream(ghostRoot.toPath()).use { children ->
             return children.any { it.fileName.toString().lowercase(Locale.ROOT) == id.lowercase(Locale.ROOT) }

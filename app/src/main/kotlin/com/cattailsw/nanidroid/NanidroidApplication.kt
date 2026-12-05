@@ -17,6 +17,9 @@ import com.cattailsw.nanidroid.install.ImportCoordinator
 import com.cattailsw.nanidroid.install.PrivateFiles
 import com.cattailsw.nanidroid.runtime.GhostRuntime
 import com.cattailsw.nanidroid.runtime.HostNativePort
+import com.cattailsw.nanidroid.space.GhostSpaceCoordinator
+import com.cattailsw.nanidroid.space.GhostStorageManager
+import com.cattailsw.nanidroid.space.GhostStorageNamespace
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -25,13 +28,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
 class NanidroidApplication : Application() {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val recovered = CompletableDeferred<Unit>()
-    private val namespaceLock: Mutex = Mutex()
+    private val namespace = GhostStorageNamespace()
     val bundledGhostRepository: BundledGhostRepository by lazy {
         BundledGhostRepository(
             openAsset = { assets.open("nanidroid.zip") },
@@ -57,8 +59,15 @@ class NanidroidApplication : Application() {
     private val lastGhostStore by lazy {
         PreferencesLastGhostStore(getSharedPreferences("last_ghost", MODE_PRIVATE))
     }
+    val ghostStorageManager by lazy {
+        GhostStorageManager(
+            filesDir, installedGhostRepository, { bundledInstall.await() }, lastGhostStore, bootState,
+            surfaceImageLoader::evictDirectory, namespace, awaitRecovery = { recovered.await() }
+        )
+    }
+    val ghostSpaceCoordinator by lazy { GhostSpaceCoordinator(ghostStorageManager, runtime, importCoordinator) }
     val ghostImporter by lazy {
-        GhostImporter(filesDir, namespaceLock = namespaceLock, awaitRecovery = { recovered.await() })
+        GhostImporter(filesDir, namespace = namespace, awaitRecovery = { recovered.await() })
     }
     val importCoordinator by lazy { ImportCoordinator(ghostImporter, runtime, applicationScope) }
     val importAttemptStore by lazy {
@@ -70,6 +79,7 @@ class NanidroidApplication : Application() {
         applicationScope.launch {
             try {
                 recover("abandoned ghost imports") { ghostImporter.recoverAbandonedAttempts() }
+                recover("interrupted ghost removals") { ghostStorageManager.recoverInterruptedRemovals() }
             } finally {
                 recovered.complete(Unit)
             }
