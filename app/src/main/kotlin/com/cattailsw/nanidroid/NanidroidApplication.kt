@@ -7,53 +7,91 @@ import com.cattailsw.nanidroid.data.PreferencesBootStateStore
 import com.cattailsw.nanidroid.data.PreferencesLastGhostStore
 import com.cattailsw.nanidroid.engine.BuiltInShiori
 import com.cattailsw.nanidroid.engine.NativeShioriHost
+import com.cattailsw.nanidroid.ghost.BundledGhostInstall
 import com.cattailsw.nanidroid.ghost.BundledGhostRepository
+import com.cattailsw.nanidroid.ghost.CachedSurfaceImageLoader
 import com.cattailsw.nanidroid.ghost.InstalledGhostRepository
 import com.cattailsw.nanidroid.install.GhostImporter
 import com.cattailsw.nanidroid.install.ImportAttemptStore
 import com.cattailsw.nanidroid.install.ImportCoordinator
+import com.cattailsw.nanidroid.install.PrivateFiles
 import com.cattailsw.nanidroid.runtime.GhostRuntime
 import com.cattailsw.nanidroid.runtime.HostNativePort
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
 class NanidroidApplication : Application() {
-    private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val ghostImporter: GhostImporter by lazy { GhostImporter(filesDir) }
+    val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val recovered = CompletableDeferred<Unit>()
+    private val namespaceLock: Mutex = Mutex()
+    val bundledGhostRepository: BundledGhostRepository by lazy {
+        BundledGhostRepository(
+            openAsset = { assets.open("nanidroid.zip") },
+            ghostRoot = File(filesDir, "ghost")
+        )
+    }
+    private val bundledInstall by lazy {
+        BundledGhostInstall(applicationScope + Dispatchers.IO) {
+            recovered.await()
+            val privateFiles = PrivateFiles(filesDir)
+            privateFiles.validateRoot()
+            privateFiles.ensureDirectory(privateFiles.path.resolve("ghost"))
+            bundledGhostRepository.ensureInstalled()
+        }
+    }
+    val installedGhostRepository: InstalledGhostRepository by lazy {
+        InstalledGhostRepository(File(filesDir, "ghost"))
+    }
+    val surfaceImageLoader by lazy { CachedSurfaceImageLoader() }
+    private val bootState by lazy {
+        PreferencesBootStateStore(getSharedPreferences("boot_state", MODE_PRIVATE))
+    }
+    private val lastGhostStore by lazy {
+        PreferencesLastGhostStore(getSharedPreferences("last_ghost", MODE_PRIVATE))
+    }
+    val ghostImporter by lazy {
+        GhostImporter(filesDir, namespaceLock = namespaceLock, awaitRecovery = { recovered.await() })
+    }
+    val importCoordinator by lazy { ImportCoordinator(ghostImporter, runtime, applicationScope) }
+    val importAttemptStore by lazy {
+        ImportAttemptStore.fromPreferences(getSharedPreferences("import_attempt", MODE_PRIVATE))
+    }
+
     override fun onCreate() {
         super.onCreate()
         applicationScope.launch {
             try {
-                ghostImporter.recoverAbandonedAttempts()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e("NanidroidApplication", "Unable to recover abandoned ghost imports", e)
+                recover("abandoned ghost imports") { ghostImporter.recoverAbandonedAttempts() }
+            } finally {
+                recovered.complete(Unit)
             }
+            recover("selected ghost") { runtime.refreshSelectedGhost() }
         }
     }
 
-    val importCoordinator: ImportCoordinator by lazy {
-        ImportCoordinator(ghostImporter, runtime, applicationScope)
-    }
-    val importAttemptStore: ImportAttemptStore by lazy {
-        ImportAttemptStore.fromPreferences(getSharedPreferences("import_attempt", MODE_PRIVATE))
+    private suspend fun recover(description: String, action: suspend () -> Unit) {
+        try {
+            action()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.e("NanidroidApplication", "Unable to recover $description", error)
+        }
     }
 
     val runtime: GhostRuntime by lazy {
-        val repository = BundledGhostRepository(
-            openAsset = { assets.open("nanidroid.zip") },
-            ghostRoot = File(filesDir, "ghost")
-        )
         GhostRuntime(
             loadGhost = {
                 withContext(Dispatchers.IO) {
-                    repository.load(repository.ensureInstalled(), resources.configuration.locales[0])
+                    bundledGhostRepository.load(bundledInstall.await(), resources.configuration.locales[0])
                 }
             },
             engineFactory = { BuiltInShiori(it.content) },
@@ -63,10 +101,10 @@ class NanidroidApplication : Application() {
                     applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
                 )
             },
-            bootState = PreferencesBootStateStore(getSharedPreferences("boot_state", MODE_PRIVATE)),
+            bootState = bootState,
             scope = applicationScope,
-            installedGhosts = InstalledGhostRepository(File(filesDir, "ghost")),
-            lastGhostStore = PreferencesLastGhostStore(getSharedPreferences("last_ghost", MODE_PRIVATE)),
+            installedGhosts = installedGhostRepository,
+            lastGhostStore = lastGhostStore,
             nativeHost = HostNativePort(NativeShioriHost.process)
         )
     }

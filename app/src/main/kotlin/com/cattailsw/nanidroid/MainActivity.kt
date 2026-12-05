@@ -21,7 +21,6 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.lifecycleScope
-import com.cattailsw.nanidroid.ghost.CachedSurfaceImageLoader
 import com.cattailsw.nanidroid.runtime.StageState
 import com.cattailsw.nanidroid.ui.BalloonLinks
 import com.cattailsw.nanidroid.ui.GhostStage
@@ -149,7 +148,5 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    private companion object {
-        val imageLoader = CachedSurfaceImageLoader()
-    }
+    private val imageLoader get() = (application as NanidroidApplication).surfaceImageLoader
 }

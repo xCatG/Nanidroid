@@ -1,6 +1,7 @@
 package com.cattailsw.nanidroid.install
 
 import java.io.File
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -10,23 +11,16 @@ import java.util.UUID
 /** Owns only private import-staging/attempt-* trees. */
 internal class ImportStaging(
     filesDir: File,
-    private val beforeCleanup: () -> Unit = {},
+    private val beforeCleanup: () -> Unit = {}
 ) {
-    private val files = filesDir.toPath()
-    private val root = files.resolve("import-staging")
+    private val privateFiles = PrivateFiles(filesDir)
+    private val root = privateFiles.path.resolve("import-staging")
 
-    /** The parent of filesDir is the Android app-private root; higher ancestors are OS-owned. */
-    fun validatePrivateRoot() {
-        val appRoot = requireNotNull(files.parent) { "Private files directory has no parent" }
-        require(safeDirectory(appRoot) && safeDirectory(files)) { "Private files path is linked or invalid" }
-    }
+    fun validatePrivateRoot() = privateFiles.validateRoot()
 
     fun recover() {
         validatePrivateRoot()
-        if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return
-        require(safeDirectory(root)) {
-            "Import staging root is invalid"
-        }
+        if (!privateFiles.existingDirectory(root)) return
         Files.newDirectoryStream(root).use { children ->
             children.forEach { child ->
                 if (child.fileName.toString().startsWith("attempt-")) deleteAttempt(child)
@@ -36,10 +30,7 @@ internal class ImportStaging(
 
     fun begin(): File {
         validatePrivateRoot()
-        if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(root)
-        require(safeDirectory(root)) {
-            "Import staging root is invalid"
-        }
+        privateFiles.ensureDirectory(root)
         return Files.createDirectory(root.resolve("attempt-${UUID.randomUUID()}")).toFile()
     }
 
@@ -51,20 +42,47 @@ internal class ImportStaging(
         }
         if (!Files.exists(attempt, LinkOption.NOFOLLOW_LINKS)) return
         beforeCleanup()
-        require(safeDirectory(attempt)) {
+        require(privateFiles.existingDirectory(attempt)) {
             "Import attempt is linked or invalid"
         }
         val paths = Files.walk(attempt).use { it.iterator().asSequence().toList() }
-        require(paths.none { linkedOrSpecial(it) }) { "Import staging contains a link" }
+        require(paths.none { PrivateFiles.isLinkOrSpecial(PrivateFiles.attributes(it)) }) {
+            "Import staging contains a link"
+        }
         paths.sortedByDescending { it.nameCount }.forEach { Files.delete(it) }
     }
+}
 
-    private fun safeDirectory(path: Path): Boolean = Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) &&
-        !linkedOrSpecial(path)
+/** Validates app-owned roots without resolving a symlink or Windows junction. */
+internal class PrivateFiles(filesDir: File) {
+    val path: Path = filesDir.toPath()
 
-    private fun linkedOrSpecial(path: Path): Boolean {
-        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        // Windows junctions are reported as "other" rather than symbolic links by Java.
-        return attributes.isSymbolicLink || attributes.isOther
+    fun validateRoot() {
+        val appRoot = requireNotNull(path.parent) { "Private files directory has no parent" }
+        require(existingDirectory(appRoot) && existingDirectory(path)) { "Private files path is linked or invalid" }
+    }
+
+    fun existingDirectory(path: Path): Boolean {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return false
+        require(isDirectory(attributes(path))) { "Private directory is linked or invalid: ${path.fileName}" }
+        return true
+    }
+
+    fun ensureDirectory(path: Path) {
+        try {
+            Files.createDirectory(path)
+        } catch (_: FileAlreadyExistsException) {
+            check(existingDirectory(path))
+        }
+    }
+
+    companion object {
+        fun attributes(path: Path): BasicFileAttributes =
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+
+        fun isDirectory(attrs: BasicFileAttributes): Boolean =
+            attrs.isDirectory && !isLinkOrSpecial(attrs)
+
+        fun isLinkOrSpecial(attrs: BasicFileAttributes): Boolean = attrs.isSymbolicLink || attrs.isOther
     }
 }
