@@ -162,6 +162,14 @@
       "reason": "Deterministic bundled/synthetic regression"
     },
     {
+      "class": "com.cattailsw.nanidroid.StartupRecoveryTest",
+      "method": "startupSweepsInterruptedRemovalWithoutTouchingPublishedGhost",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Startup reconciles a committed removal without touching another published ghost"
+    },
+    {
       "class": "com.cattailsw.nanidroid.WalkingSkeletonInstrumentationTest",
       "method": "bundledKeroTapDispatchesOnceWithSurfaceCoordinatesAndToolsReply",
       "suite": "self-contained",
