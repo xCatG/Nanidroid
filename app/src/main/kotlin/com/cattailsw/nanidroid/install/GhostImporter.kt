@@ -6,11 +6,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.InternalCoroutinesApi
@@ -34,79 +33,88 @@ class GhostImporter(
     internal val writeSourceChunk: (OutputStream, ByteArray, Int) -> Unit = { output, bytes, count ->
         output.write(bytes, 0, count)
     },
+    private val namespaceLock: Mutex = Mutex(),
+    private val awaitRecovery: suspend () -> Unit = {},
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     private val mutex = Mutex()
     private val staging = ImportStaging(filesDir, beforeCleanup)
     private val ghostRoot = File(filesDir, "ghost")
 
     suspend fun recoverAbandonedAttempts() = mutex.withLock {
-        withContext(Dispatchers.IO) { staging.recover() }
+        withContext(ioDispatcher) { staging.recover() }
     }
 
     suspend fun importArchive(
         openSource: () -> InputStream,
-        onValidated: suspend (ImportPackage) -> Unit,
-    ): ImportOutcome = mutex.withLock {
-        var attempt: File? = null
-        var committedId: String? = null
-        var outcome: ImportOutcome
-        try {
-            withContext(Dispatchers.IO) { staging.recover() }
-            currentCoroutineContext().ensureActive()
-            attempt = withContext(Dispatchers.IO) { staging.begin() }
-            val source = File(attempt, "source.nar")
-            val job = currentCoroutineContext()[Job]
-            withContext(Dispatchers.IO) { copySource(openSource, source, job) { job?.ensureActive() } }
-            currentCoroutineContext().ensureActive()
-            val metadata = withContext(Dispatchers.IO) { reader.inspect(source) { job?.ensureActive() } }
-            validateId(metadata.directoryId)
-            if (metadata.directoryId.equals("nanidroid", ignoreCase = true) ||
-                withContext(Dispatchers.IO) { collision(metadata.directoryId) }) {
-                outcome = ImportOutcome.Refused(metadata.directoryId)
-            } else {
-                onValidated(metadata)
+        onValidated: suspend (ImportPackage) -> Unit
+    ): ImportOutcome {
+        awaitRecovery()
+        return mutex.withLock {
+            var attempt: File? = null
+            var committedId: String? = null
+            var outcome: ImportOutcome
+            try {
+                withContext(ioDispatcher) { staging.recover() }
                 currentCoroutineContext().ensureActive()
-                val tree = File(attempt, "tree")
-                val candidate = File(tree, metadata.directoryId)
-                withContext(Dispatchers.IO) {
-                    require(tree.mkdir() && candidate.mkdir()) { "Cannot create import staging tree" }
-                    reader.extract(source, metadata, candidate) { job?.ensureActive() }
-                    InstalledGhostRepository(tree, limits.ghostDescriptorBytes).validate(metadata.directoryId)
-                }
+                attempt = withContext(ioDispatcher) { staging.begin() }
+                val source = File(attempt, "source.nar")
+                val job = currentCoroutineContext()[Job]
+                withContext(ioDispatcher) { copySource(openSource, source, job) { job?.ensureActive() } }
                 currentCoroutineContext().ensureActive()
-                outcome = withContext(Dispatchers.IO) {
-                    prepareGhostRoot()
-                    if (collision(metadata.directoryId)) ImportOutcome.Refused(metadata.directoryId)
-                    else {
-                        beforeMove()
-                        // Check again after injected faults or a concurrent non-import writer.
-                        if (collision(metadata.directoryId)) ImportOutcome.Refused(metadata.directoryId)
-                        else try {
-                            job?.ensureActive()
-                            Files.move(candidate.toPath(), ghostRoot.resolve(metadata.directoryId).toPath())
-                            committedId = metadata.directoryId
-                            ImportOutcome.Installed(metadata.directoryId)
-                        } catch (_: FileAlreadyExistsException) {
-                            ImportOutcome.Refused(metadata.directoryId)
+                val metadata = withContext(ioDispatcher) { reader.inspect(source) { job?.ensureActive() } }
+                validateId(metadata.directoryId)
+                if (metadata.directoryId.equals("nanidroid", ignoreCase = true) ||
+                    withContext(ioDispatcher) { collision(metadata.directoryId) }
+                ) {
+                    outcome = ImportOutcome.Refused(metadata.directoryId)
+                } else {
+                    onValidated(metadata)
+                    currentCoroutineContext().ensureActive()
+                    val tree = File(attempt, "tree")
+                    val candidate = File(tree, metadata.directoryId)
+                    withContext(ioDispatcher) {
+                        require(tree.mkdir() && candidate.mkdir()) { "Cannot create import staging tree" }
+                        reader.extract(source, metadata, candidate) { job?.ensureActive() }
+                        InstalledGhostRepository(tree, limits.ghostDescriptorBytes).validate(metadata.directoryId)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    outcome = namespaceLock.withLock {
+                        withContext(ioDispatcher) {
+                            prepareGhostRoot()
+                            if (collision(metadata.directoryId)) ImportOutcome.Refused(metadata.directoryId)
+                            else {
+                                beforeMove()
+                                // Check again after injected faults or a concurrent non-import writer.
+                                if (collision(metadata.directoryId)) ImportOutcome.Refused(metadata.directoryId)
+                                else try {
+                                    job?.ensureActive()
+                                    Files.move(candidate.toPath(), ghostRoot.resolve(metadata.directoryId).toPath())
+                                    committedId = metadata.directoryId
+                                    ImportOutcome.Installed(metadata.directoryId)
+                                } catch (_: FileAlreadyExistsException) {
+                                    ImportOutcome.Refused(metadata.directoryId)
+                                }
+                            }
                         }
                     }
+                    if (committedId != null) runCatching { afterMove() }
                 }
-                if (committedId != null) runCatching { afterMove() }
-            }
-        } catch (_: CancellationException) {
-            outcome = committedId?.let(ImportOutcome::Installed) ?: ImportOutcome.Cancelled
-        } catch (e: Exception) {
-            outcome = committedId?.let(ImportOutcome::Installed)
-                ?: ImportOutcome.Failed(friendlyFailure(e))
-        } finally {
-            // The IO return dispatch must also be noncancellable after publication.
-            withContext(NonCancellable) {
-                withContext(Dispatchers.IO) {
-                    attempt?.let { runCatching { staging.cleanup(it) } }
+            } catch (_: CancellationException) {
+                outcome = committedId?.let(ImportOutcome::Installed) ?: ImportOutcome.Cancelled
+            } catch (e: Exception) {
+                outcome = committedId?.let(ImportOutcome::Installed)
+                    ?: ImportOutcome.Failed(friendlyFailure(e))
+            } finally {
+                // The IO return dispatch must also be noncancellable after publication.
+                withContext(NonCancellable) {
+                    withContext(ioDispatcher) {
+                        attempt?.let { runCatching { staging.cleanup(it) } }
+                    }
                 }
             }
+            outcome
         }
-        outcome
     }
 
     @OptIn(InternalCoroutinesApi::class)
@@ -144,20 +152,17 @@ class GhostImporter(
     }
 
     private fun validateId(id: String) {
-        require(id.isNotEmpty() && id == id.trim() && !id.startsWith('.') && !id.endsWith('.') &&
-            id.none { it == '/' || it == '\\' || it == ':' || it.isISOControl() }) {
+        require(
+            id.isNotEmpty() && id == id.trim() && !id.startsWith('.') && !id.endsWith('.') &&
+                id.none { it == '/' || it == '\\' || it == ':' || it.isISOControl() }
+        ) {
             "Invalid ghost directory"
         }
     }
 
     private fun prepareGhostRoot() {
         staging.validatePrivateRoot()
-        val path = ghostRoot.toPath()
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(path)
-        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        require(attributes.isDirectory && !attributes.isSymbolicLink && !attributes.isOther) {
-            "Ghost root is invalid"
-        }
+        PrivateFiles(filesDir).ensureDirectory(ghostRoot.toPath())
     }
 
     private fun collision(id: String): Boolean {
