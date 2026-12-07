@@ -38,7 +38,9 @@ class StageViewModel(
     fun cancelImport() = picker.cancelImport()
     fun acknowledgeImport(id: String) = picker.acknowledge(id)
     fun dismissInterrupted() = picker.dismissInterrupted()
-    fun cancelRunningOnStop() = picker.cancelRunningOnStop()
+
+    // The stage also stops imports admitted directly through its coordinator.
+    fun cancelRunningOnStop() = picker.cancelImport()
 
     suspend fun start(language: String) = runtime.start(language)
     fun setResumed(resumed: Boolean) = runtime.setResumed(resumed)
