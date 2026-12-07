@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -22,31 +21,26 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.lifecycleScope
 import com.cattailsw.nanidroid.runtime.StageState
+import com.cattailsw.nanidroid.ui.ActivityImportPicker
 import com.cattailsw.nanidroid.ui.BalloonLinks
 import com.cattailsw.nanidroid.ui.GhostStage
 import com.cattailsw.nanidroid.ui.NanidroidTheme
 import com.cattailsw.nanidroid.ui.Notice
 import com.cattailsw.nanidroid.ui.NoticeCatalog
 import com.cattailsw.nanidroid.ui.StageViewModel
-import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val characterInteractionActive = mutableStateOf(false)
-    private val importHost = Any()
-    private val documentPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val resolver = application.contentResolver
-        viewModel.submitPickerResult(
-            uri?.let { selected ->
-                {
-                    if (selected.scheme != "content") throw IOException("Unsupported document URI")
-                    resolver.openInputStream(selected) ?: throw IOException("Unable to read document")
-                }
-            }
-        )
-    }
+    private val importPicker = ActivityImportPicker(
+        activity = this,
+        onStartHost = { viewModel.onImportActivityStart(it) },
+        onSetStarted = { host, started -> viewModel.setImportActivityStarted(host, started) },
+        onStopNotChangingConfig = { viewModel.cancelImport() },
+        onSubmitResult = { viewModel.submitPickerResult(it) }
+    )
     private val viewModel: StageViewModel by viewModels {
         val app = application as NanidroidApplication
         object : ViewModelProvider.Factory {
@@ -94,6 +88,7 @@ class MainActivity : ComponentActivity() {
             val state by viewModel.state.collectAsStateWithLifecycle()
             val importState by viewModel.importState.collectAsStateWithLifecycle()
             val interrupted by viewModel.importInterrupted.collectAsStateWithLifecycle()
+            val importForeignBusy by viewModel.importForeignBusy.collectAsStateWithLifecycle()
             var linkError by remember { mutableStateOf<String?>(null) }
             BackHandler(state !is StageState.Finished) { viewModel.close() }
             LaunchedEffect(state) { if (state is StageState.Finished) finish() }
@@ -113,7 +108,7 @@ class MainActivity : ComponentActivity() {
                     onCharacterDoubleClickResolved = viewModel::doubleClick,
                     onCharacterMoveResolved = viewModel::move,
                     importState = importState,
-                    onImport = { viewModel.launchImport { documentPicker.launch(arrayOf("*/*")) } },
+                    onImport = { viewModel.launchImport { importPicker.launch() } },
                     onCancelImport = viewModel::cancelImport,
                     onClose = viewModel::close,
                     onAcknowledgeImport = viewModel::acknowledgeImport,
@@ -131,7 +126,8 @@ class MainActivity : ComponentActivity() {
                             startActivity(Intent(action, uri))
                         }
                     },
-                    linkError = linkError
+                    linkError = linkError,
+                    importForeignBusy = importForeignBusy
                 )
             }
         }
@@ -139,12 +135,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        viewModel.onImportActivityStart(importHost)
+        importPicker.onStart()
     }
 
     override fun onStop() {
-        viewModel.setImportActivityStarted(importHost, false)
-        if (!isChangingConfigurations) viewModel.cancelRunningOnStop()
+        importPicker.onStop(isChangingConfigurations)
         super.onStop()
     }
 

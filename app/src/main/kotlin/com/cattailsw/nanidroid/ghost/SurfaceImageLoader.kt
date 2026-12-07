@@ -17,26 +17,32 @@ fun interface SurfaceImageLoader {
 class CachedSurfaceImageLoader(
     private val decode: (File) -> ImageBitmap = ::decodeSurfaceImage
 ) : SurfaceImageLoader {
-    private val cache = mutableMapOf<String, ImageBitmap>()
+    private data class CacheEntry(val bitmap: ImageBitmap, val canonicalPath: String)
+
+    private val cache = mutableMapOf<String, CacheEntry>()
     private var generation = 0L
 
     fun evictDirectory(directory: File) {
-        val prefix = directory.canonicalPath + File.separator
+        val canonicalPrefix = directory.canonicalPath + File.separator
+        val absolutePrefix = directory.absolutePath + File.separator
         synchronized(cache) {
             generation++
-            cache.keys.removeAll { it.startsWith(prefix) }
+            cache.entries.removeAll { (key, entry) ->
+                key.startsWith(absolutePrefix) || entry.canonicalPath.startsWith(canonicalPrefix)
+            }
         }
     }
 
     override suspend fun load(file: File): ImageBitmap = withContext(Dispatchers.IO) {
-        val path = file.canonicalPath
+        val key = file.absolutePath
         val started = synchronized(cache) {
-            cache[path]?.let { return@withContext it }
+            cache[key]?.let { return@withContext it.bitmap }
             generation
         }
         val image = decode(file)
+        val canonicalPath = file.canonicalPath
         synchronized(cache) {
-            if (started == generation) cache.getOrPut(path) { image } else image
+            if (started == generation) cache.getOrPut(key) { CacheEntry(image, canonicalPath) }.bitmap else image
         }
     }
 }

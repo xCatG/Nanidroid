@@ -10,6 +10,7 @@
     <string name="stage_show_bounds">顯示觸控範圍</string>
     <string name="stage_bounds_on">觸控範圍顯示已開啟</string>
     <string name="stage_bounds_off">觸控範圍顯示已關閉</string>
+    <string name="stage_import_foreign_busy">目前正在執行另一個匯入作業。</string>
     <string name="manage_space_title">管理空間</string>
     <string name="manage_space_back">返回</string>
     <string name="manage_space_import_nar">匯入 .nar</string>

@@ -45,7 +45,9 @@ class ManageSpaceViewModel(
         applicationScope = applicationScope,
         importPicker = ImportPickerPort { pickerRequests.trySend(Unit) },
         clearAllDataPort = clearAllData,
-        observationScope = viewModelScope
+        observationScope = viewModelScope,
+        ownsAttempt = picker::ownsAttempt,
+        ownedAttempt = picker.ownedAttempt
     )
 
     val state: StateFlow<ManageSpaceState> = store.state
@@ -61,7 +63,7 @@ class ManageSpaceViewModel(
     fun dismissInterrupted() = picker.dismissInterrupted()
 
     override fun onCleared() {
-        picker.abandonOwnedPicking()
+        picker.discardOwnedAttempt()
         super.onCleared()
     }
 }

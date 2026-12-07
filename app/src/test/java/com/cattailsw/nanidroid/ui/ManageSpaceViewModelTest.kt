@@ -11,16 +11,23 @@ import com.cattailsw.nanidroid.install.ImportCoordinator
 import com.cattailsw.nanidroid.install.ImportOrigin
 import com.cattailsw.nanidroid.install.ImportState
 import com.cattailsw.nanidroid.runtime.GhostRuntime
+import com.cattailsw.nanidroid.runtime.StageState
 import com.cattailsw.nanidroid.space.ClearAllDataPort
 import com.cattailsw.nanidroid.space.GhostSpaceCoordinator
 import com.cattailsw.nanidroid.space.SpaceMessage
 import com.cattailsw.nanidroid.space.StorageFixture
 import com.cattailsw.nanidroid.space.testNar
 import java.io.File
+import kotlin.coroutines.CoroutineContext
 import kotlin.reflect.KClass
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
@@ -28,6 +35,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -107,6 +115,119 @@ class ManageSpaceViewModelTest {
         assertEquals(ImportState.Idle, fixture.imports.state.value)
     }
 
+    @Test fun cancelRunningOnStopFollowedByOwnerClearSettlesToIdleAndUnblocksStage() = testViewModels { fixture ->
+        val owner = fixture.newModel()
+        val host = Any()
+        owner.onImportActivityStart(host)
+        runCurrent()
+        val id = requireNotNull(owner.beginPicking())
+        owner.submitPickerResult { testNar("visitor").inputStream() }
+        runCurrent()
+        assertEquals(ImportState.Running(id, ImportOrigin.MANAGE_SPACE), fixture.imports.state.value)
+
+        owner.setImportActivityStarted(host, false)
+        owner.cancelRunningOnStop()
+        fixture.clear(owner)
+        assertEquals(ImportState.Running(id, ImportOrigin.MANAGE_SPACE), fixture.imports.state.value)
+        assertNull(fixture.imports.beginPicking(ImportOrigin.STAGE))
+
+        fixture.releaseImport.complete(Unit)
+        runCurrent()
+        assertEquals(ImportState.Idle, fixture.imports.state.value)
+        assertFalse(fixture.disk.root.resolve("visitor").exists())
+        assertNotNull(fixture.imports.beginPicking(ImportOrigin.STAGE))
+    }
+
+    @Test fun ownerClearDuringRunningAfterMoveCommitsKeepsGhostAndRefreshesListeners() = testViewModels { fixture ->
+        fixture.disk.install("nanidroid")
+        fixture.runtime.start("en")
+        runCurrent()
+        val owner = fixture.newModel()
+        val observer = fixture.newModel()
+        owner.onImportActivityStart(Any())
+        observer.onImportActivityStart(Any())
+        runCurrent()
+        assertFalse(observer.state.value.isLoading)
+
+        owner.beginPicking()
+        fixture.afterMove = { fixture.clear(owner) }
+        owner.submitPickerResult { testNar("visitor").inputStream() }
+        fixture.releaseImport.complete(Unit)
+        runCurrent()
+
+        assertEquals(ImportState.Idle, fixture.imports.state.value)
+        assertTrue(fixture.disk.root.resolve("visitor").isDirectory)
+        assertEquals(1L, fixture.imports.installationVersion.value)
+        val ready = fixture.runtime.state.value as StageState.Ready
+        assertTrue(ready.installedGhosts.any { it.directoryId == "visitor" })
+        assertTrue(observer.state.value.ghosts.any { it.directoryId == "visitor" })
+        assertNull(observer.state.value.message)
+    }
+
+    @Test fun clearingObserverWhileOwnerRunningDoesNotDiscardOwnersAttempt() = testViewModels { fixture ->
+        val owner = fixture.newModel()
+        val observer = fixture.newModel()
+        owner.onImportActivityStart(Any())
+        observer.onImportActivityStart(Any())
+        runCurrent()
+
+        val id = requireNotNull(owner.beginPicking())
+        owner.submitPickerResult { testNar("visitor").inputStream() }
+        runCurrent()
+        val running = ImportState.Running(id, ImportOrigin.MANAGE_SPACE)
+        assertEquals(running, fixture.imports.state.value)
+
+        fixture.clear(observer)
+        assertEquals(running, fixture.imports.state.value)
+        fixture.releaseImport.complete(Unit)
+        runCurrent()
+        assertEquals(SpaceMessage.ImportInstalled("visitor"), owner.state.value.message)
+        assertEquals(ImportState.Idle, fixture.imports.state.value)
+        assertTrue(fixture.disk.root.resolve("visitor").isDirectory)
+    }
+
+    @Test fun discardedImportReleasesCoordinatorEvenWhenRuntimeRefreshIsCancelled() = testViewModels { fixture ->
+        fixture.disk.install("nanidroid")
+        fixture.runtime.start("en")
+        runCurrent()
+        val owner = fixture.newModel()
+        owner.onImportActivityStart(Any())
+        runCurrent()
+
+        owner.beginPicking()
+        fixture.afterMove = {
+            fixture.clear(owner)
+            fixture.cancelRuntimeOnNextIo = true
+        }
+        owner.submitPickerResult { testNar("visitor").inputStream() }
+        fixture.releaseImport.complete(Unit)
+        runCurrent()
+
+        assertEquals(ImportState.Idle, fixture.imports.state.value)
+        assertTrue(fixture.disk.root.resolve("visitor").isDirectory)
+        assertNotNull(fixture.imports.beginPicking(ImportOrigin.STAGE))
+    }
+
+    @Test fun freshViewModelWithMatchingSavedIdObservesAlreadyCompletedAttemptBeforeOnStart() =
+        testViewModels { fixture ->
+            val id = requireNotNull(fixture.imports.beginPicking(ImportOrigin.MANAGE_SPACE))
+            fixture.imports.acceptResult(id, ImportOrigin.MANAGE_SPACE) { testNar("visitor").inputStream() }
+            fixture.releaseImport.complete(Unit)
+            runCurrent()
+            assertEquals(ImportState.Completed::class, fixture.imports.state.value::class)
+
+            val saved = SavedStateHandle(mapOf("import_attempt_id" to id, "import_phase" to "running"))
+            val recreated = fixture.newModel(saved)
+            runCurrent()
+
+            assertEquals(SpaceMessage.ImportInstalled("visitor"), recreated.state.value.message)
+            assertEquals(ImportState.Idle, fixture.imports.state.value)
+
+            recreated.onImportActivityStart(Any())
+            runCurrent()
+            assertFalse(recreated.importInterrupted.value)
+        }
+
     private fun testViewModels(block: suspend TestScope.(Fixture) -> Unit) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val fixture = Fixture(folder.newFolder(), this)
@@ -122,18 +243,43 @@ class ManageSpaceViewModelTest {
     private class Fixture(files: File, scope: TestScope) {
         val disk = StorageFixture(files, scope)
         val releaseImport = CompletableDeferred<Unit>()
+        var afterMove: () -> Unit = {}
+        var cancelRuntimeOnNextIo = false
         private val applicationScope = scope.backgroundScope
-        private val runtime = GhostRuntime(
-            loadGhost = { error("The stage remains cold") },
-            engineFactory = { error("The stage remains cold") },
+        private val runtimeScope =
+            CoroutineScope(SupervisorJob(applicationScope.coroutineContext.job) + disk.dispatcher)
+        private val runtimeIoDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (cancelRuntimeOnNextIo) {
+                    cancelRuntimeOnNextIo = false
+                    runtimeScope.cancel()
+                }
+                disk.dispatcher.dispatch(context, block)
+            }
+        }
+        val runtime = GhostRuntime(
+            loadGhost = {
+                com.cattailsw.nanidroid.ghost.BundledGhost("nanidroid", "Nanidroid", "", "", emptyMap(), "")
+            },
+            engineFactory = {
+                object : com.cattailsw.nanidroid.engine.ShioriEngine {
+                    override suspend fun request(event: com.cattailsw.nanidroid.engine.ShioriEvent) =
+                        com.cattailsw.nanidroid.engine.ShioriReply(204)
+                }
+            },
             bootState = disk.boot,
-            scope = applicationScope,
+            scope = runtimeScope,
             installedGhosts = disk.repository,
             lastGhostStore = disk.last,
-            ioDispatcher = disk.dispatcher
+            ioDispatcher = runtimeIoDispatcher,
+            elapsedRealtime = { 0L }
         )
         private val importer = GhostImporter(
-            files, namespace = disk.namespace, awaitRecovery = { releaseImport.await() }, ioDispatcher = disk.dispatcher
+            files,
+            namespace = disk.namespace,
+            awaitRecovery = { releaseImport.await() },
+            afterMove = { afterMove() },
+            ioDispatcher = disk.dispatcher
         )
         val imports = ImportCoordinator(importer, runtime, applicationScope)
         private val coordinator = GhostSpaceCoordinator(disk.storage, runtime, imports)

@@ -1,7 +1,7 @@
 package com.cattailsw.nanidroid.install
 
+import com.cattailsw.nanidroid.ghost.GhostLayout
 import com.cattailsw.nanidroid.ghost.InstalledGhostRepository
-import com.cattailsw.nanidroid.runtime.BUNDLED_GHOST_ID
 import com.cattailsw.nanidroid.space.GhostStorageNamespace
 import java.io.File
 import java.io.InputStream
@@ -41,7 +41,7 @@ class GhostImporter(
 ) {
     private val mutex = Mutex()
     private val staging = ImportStaging(filesDir, beforeCleanup)
-    private val ghostRoot = File(filesDir, "ghost")
+    private val ghostRoot = GhostLayout.ghostRoot(filesDir)
 
     suspend fun recoverAbandonedAttempts() = mutex.withLock {
         withContext(ioDispatcher) { staging.recover() }
@@ -66,7 +66,7 @@ class GhostImporter(
                 currentCoroutineContext().ensureActive()
                 val metadata = withContext(ioDispatcher) { reader.inspect(source) { job?.ensureActive() } }
                 validateId(metadata.directoryId)
-                if (metadata.directoryId.equals(BUNDLED_GHOST_ID, ignoreCase = true) ||
+                if (GhostLayout.isReservedBundledId(metadata.directoryId) ||
                     withContext(ioDispatcher) { collision(metadata.directoryId) }
                 ) {
                     outcome = ImportOutcome.Refused(metadata.directoryId)

@@ -19,11 +19,13 @@ import com.cattailsw.nanidroid.engine.UnsupportedShiori
 import com.cattailsw.nanidroid.ghost.BuiltInDictionaryLocale
 import com.cattailsw.nanidroid.ghost.BundledGhost
 import com.cattailsw.nanidroid.ghost.GhostDescriptor
+import com.cattailsw.nanidroid.ghost.GhostLayout
 import com.cattailsw.nanidroid.ghost.InstalledGhostRepository
 import com.cattailsw.nanidroid.ghost.NativeProfileDirectory
 import com.cattailsw.nanidroid.ghost.ShellCatalog
 import com.cattailsw.nanidroid.ghost.SurfaceCollisionHitTest
 import com.cattailsw.nanidroid.ghost.loadShellCatalog
+import com.cattailsw.nanidroid.util.bestEffort
 import java.io.File
 import java.nio.charset.Charset
 import java.util.Locale
@@ -44,7 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal const val BUNDLED_GHOST_ID = "nanidroid"
+internal const val BUNDLED_GHOST_ID = GhostLayout.BUNDLED_GHOST_ID
 
 interface InstallEventSink {
     fun emit(id: String, references: List<String> = emptyList())
@@ -307,18 +309,27 @@ class GhostRuntime(
         }
     }
 
-    suspend fun refreshSelectedGhost() = withContext(scope.coroutineContext) {
-        val before = sessionState
-        if (before != SessionState.Idle && before != SessionState.Finished) return@withContext
-        val generation = nextId
-        val saved = withContext(ioDispatcher) {
-            lastGhostStore?.read()?.takeIf { id ->
-                runCatching { installedGhosts?.validate(id) }.getOrNull() != null
+    suspend fun refreshSelectedGhost() {
+        val dispatcher = scope.coroutineContext.minusKey(Job)
+        withContext(dispatcher) {
+            val before = sessionState
+            if (before != SessionState.Idle && before != SessionState.Finished) return@withContext
+            val generation = nextId
+            val saved = withContext(ioDispatcher) {
+                lastGhostStore?.read()?.takeIf { id ->
+                    try {
+                        installedGhosts?.validate(id) != null
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
             }
+            if (sessionState !== before || nextId != generation) return@withContext
+            coldSelection = saved ?: BUNDLED_GHOST_ID
+            publishSelectedGhost()
         }
-        if (sessionState !== before || nextId != generation) return@withContext
-        coldSelection = saved ?: BUNDLED_GHOST_ID
-        publishSelectedGhost()
     }
 
     internal suspend fun reserveAndDeactivate(id: String): Boolean = withContext(scope.coroutineContext) {
@@ -1318,12 +1329,8 @@ class GhostRuntime(
         sessionState = SessionState.Finished
         mutableState.value = StageState.Finished
         if (refreshColdSelection) {
-            try {
+            bestEffort(logger, "Unable to refresh saved ghost selection") {
                 refreshSelectedGhost()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                logger.warning("Unable to refresh saved ghost selection: ${error.message}")
             }
         }
     }

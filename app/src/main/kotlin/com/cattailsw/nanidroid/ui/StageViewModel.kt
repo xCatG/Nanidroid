@@ -25,6 +25,7 @@ class StageViewModel(
     private val picker = ImportPickerController(ImportOrigin.STAGE, coordinator, saved, attempts, viewModelScope)
     val importState = picker.state
     val importInterrupted = picker.interrupted
+    val importForeignBusy: StateFlow<Boolean> = picker.foreignBusy
 
     fun onImportActivityStart(host: Any) = picker.onActivityStart(host)
     fun setImportActivityStarted(host: Any, started: Boolean) = picker.setActivityStarted(host, started)
@@ -38,9 +39,6 @@ class StageViewModel(
     fun cancelImport() = picker.cancelImport()
     fun acknowledgeImport(id: String) = picker.acknowledge(id)
     fun dismissInterrupted() = picker.dismissInterrupted()
-
-    // The stage also stops imports admitted directly through its coordinator.
-    fun cancelRunningOnStop() = picker.cancelImport()
 
     suspend fun start(language: String) = runtime.start(language)
     fun setResumed(resumed: Boolean) = runtime.setResumed(resumed)
