@@ -136,19 +136,19 @@ class GhostImportUiTest {
         compose.runOnIdle { assertFalse(view.keepScreenOn) }
     }
 
-    @Test fun consumedIdSurvivesStoreRecreation() = kotlinx.coroutines.runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val prefs = context.getSharedPreferences("ghost_import_ui_store_test", Context.MODE_PRIVATE)
+    @Test fun consumedIdSurvivesStoreRecreation() = kotlinx.coroutines.runBlocking<Unit> {
+        val prefs = ApplicationProvider.getApplicationContext<Context>()
+            .getSharedPreferences("ghost_import_ui_store_test", Context.MODE_PRIVATE)
         prefs.edit().clear().commit()
-        val first = ImportAttemptStore.fromPreferences(prefs)
-        first.markConsumed("first")
+        val first = ImportAttemptStore.fromPreferences(prefs).apply { markConsumed("first") }
         val second = ImportAttemptStore.fromPreferences(prefs)
-        assertTrue(second.wasConsumed("first"))
-        assertFalse(second.wasConsumed("second"))
+        assertTrue(second.wasConsumed("first") && !second.wasConsumed("second"))
         second.markConsumed("second")
+        assertTrue(first.wasConsumed("first"))
+        repeat(32) { second.markConsumed("newer-$it") }
         assertFalse(first.wasConsumed("first"))
+        assertTrue(first.wasConsumed("newer-31"))
         prefs.edit().clear().commit()
-        Unit
     }
 
     @Test fun completedImportShowsResultAndExplicitSwitchPrompt() {

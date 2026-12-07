@@ -44,6 +44,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal const val BUNDLED_GHOST_ID = "nanidroid"
+
 interface InstallEventSink {
     fun emit(id: String, references: List<String> = emptyList())
 }
@@ -172,7 +174,11 @@ class GhostRuntime(
             val error: String? = null
         ) : SessionState
         class Switching(val from: Session, val to: GhostDescriptor, val phase: Phase) : SessionState
-        class Closing(val session: Session, var cleanupStarted: Boolean = false) : SessionState
+        class Closing(val session: Session) : SessionState {
+            var cleanupStarted = false
+            val done = CompletableDeferred<Unit>()
+        }
+        class Removing(val done: CompletableDeferred<Unit>) : SessionState
         class ClosingSwitch(val from: Session) : SessionState
         data object Finished : SessionState
     }
@@ -181,7 +187,22 @@ class GhostRuntime(
 
     private val mutableState = MutableStateFlow<StageState>(StageState.Loading)
     val state: StateFlow<StageState> = mutableState
+    private val mutableSelectedGhostId = MutableStateFlow(BUNDLED_GHOST_ID)
+    val selectedGhostId: StateFlow<String> = mutableSelectedGhostId
+    private var coldSelection = BUNDLED_GHOST_ID
     private var sessionState: SessionState = SessionState.Idle
+        set(value) {
+            field = value
+            publishSelectedGhost()
+        }
+
+    private val activationDrains = linkedSetOf<CompletableDeferred<Unit>>()
+    private val activeActivationDrain: CompletableDeferred<Unit>? get() = activationDrains.firstOrNull()
+    private var switchDrain: CompletableDeferred<Unit>? = null
+    private val reservedRemovals = mutableSetOf<String>()
+    private val unresolvedNativeDirectoryIds = mutableSetOf<String>()
+    private val permanentlyUnresolvedIds = mutableSetOf<String>()
+    private val nativeDirectoryIds = mutableMapOf<NativeLease, String>()
     private var nextId = 0L
     private var nextActionId = 0L
 
@@ -252,10 +273,10 @@ class GhostRuntime(
         }
     }
 
-    suspend fun offerImportedGhost(directoryId: String): ImportPromptResult =
+    suspend fun offerImportedGhost(directoryId: String, isCurrent: () -> Boolean = { true }): ImportPromptResult =
         withContext(scope.coroutineContext) {
             val active = sessionState as? SessionState.Active ?: return@withContext ImportPromptResult.Deferred
-            offerSelection(active, directoryId)
+            offerSelection(active, directoryId, isCurrent = isCurrent)
         }
 
     suspend fun refreshInstalledChoices() = withContext(scope.coroutineContext) {
@@ -272,15 +293,131 @@ class GhostRuntime(
         }
     }
 
+    private fun publishSelectedGhost() {
+        mutableSelectedGhostId.value = when (val current = sessionState) {
+            is SessionState.Active -> current.session.ghost.directoryId
+            is SessionState.Switching -> if (current.phase == Phase.Loading) {
+                current.to.directoryId.takeUnless { it in reservedRemovals } ?: BUNDLED_GHOST_ID
+            } else current.from.ghost.directoryId
+            is SessionState.Closing -> current.session.ghost.directoryId
+            is SessionState.ClosingSwitch -> current.from.ghost.directoryId
+            is SessionState.Removing -> BUNDLED_GHOST_ID
+            else -> coldSelection
+        }
+    }
+
+    suspend fun refreshSelectedGhost() = withContext(scope.coroutineContext) {
+        val before = sessionState
+        if (before != SessionState.Idle && before != SessionState.Finished) return@withContext
+        val generation = nextId
+        val saved = withContext(ioDispatcher) {
+            lastGhostStore?.read()?.takeIf { id ->
+                runCatching { installedGhosts?.validate(id) }.getOrNull() != null
+            }
+        }
+        if (sessionState !== before || nextId != generation) return@withContext
+        coldSelection = saved?.takeUnless { it in reservedRemovals } ?: BUNDLED_GHOST_ID
+        publishSelectedGhost()
+    }
+
+    internal suspend fun reserveAndDeactivate(id: String): Boolean = withContext(scope.coroutineContext) {
+        check(reservedRemovals.add(id))
+        ++selectionVersion
+        publishSelectedGhost()
+        deactivateReserved(id)
+    }
+
+    internal suspend fun releaseRemoval(id: String) = withContext(scope.coroutineContext) {
+        reservedRemovals.remove(id)
+        publishSelectedGhost()
+    }
+
+    private suspend fun deactivateReserved(id: String): Boolean {
+        while (true) {
+            val activation = activeActivationDrain
+            if (activation != null) {
+                activation.await()
+                continue
+            }
+            if (id in permanentlyUnresolvedIds) return false
+            when (val current = sessionState) {
+                SessionState.Idle, SessionState.Finished -> return id !in unresolvedNativeDirectoryIds
+                is SessionState.Loading -> current.done.await()
+                is SessionState.Removing -> current.done.await()
+                is SessionState.Closing -> {
+                    if (!current.cleanupStarted) {
+                        clearDialogue(current.session)
+                        finishClose(current, notifyDestroy = current.session.ghost.directoryId != id)
+                    }
+                    current.done.await()
+                }
+                is SessionState.ClosingSwitch -> requireNotNull(switchDrain).await()
+                is SessionState.Active -> {
+                    if (current.session.ghost.directoryId == id) {
+                        deactivateForRemoval(current.session)
+                    } else {
+                        if (current.prompt?.descriptor?.directoryId == id) {
+                            sessionState = SessionState.Active(current.session, error = current.error)
+                            publish(current.session)
+                        }
+                        return id !in unresolvedNativeDirectoryIds
+                    }
+                }
+                is SessionState.Switching -> when (current.phase) {
+                    Phase.Unloading, Phase.Loading -> requireNotNull(switchDrain).await()
+                    Phase.Dialogue -> {
+                        val from = current.from
+                        if (from.ghost.directoryId == id) {
+                            deactivateForRemoval(from)
+                        } else {
+                            if (current.to.directoryId == id) {
+                                clearDialogue(from)
+                                sessionState = SessionState.Active(from)
+                                publish(from)
+                            }
+                            return id !in unresolvedNativeDirectoryIds
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun deactivateForRemoval(from: Session) {
+        val removing = SessionState.Removing(CompletableDeferred())
+        sessionState = removing
+        clearDialogue(from)
+        try {
+            val result = from.lease?.let { shutdownSafely(it, notifyDestroy = false) }
+            shutdownError(result, from.lease)?.let(logger::warning)
+            if (sessionState !== removing) return
+            val base = getBundled()
+            if (sessionState === removing) {
+                activate(removing, null, base, currentLanguage, previousName = from.ghost.name)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (sessionState === removing) {
+                sessionState = SessionState.Idle
+                mutableState.value = StageState.Error(error.message ?: "Unable to activate bundled ghost")
+            }
+            throw error
+        } finally {
+            removing.done.complete(Unit)
+        }
+    }
+
     /** Read-only identity probe for device recreation tests. */
     internal fun activeNativeLeaseForTest(): NativeLease? =
         (sessionState as? SessionState.Active)?.session?.lease
 
     suspend fun start(language: String) = withContext(scope.coroutineContext) {
+        if (sessionState == SessionState.Finished || sessionState == SessionState.Idle) activeActivationDrain?.await()
         when (val current = sessionState) {
             is SessionState.Loading -> { current.done.await(); return@withContext }
             is SessionState.Active, is SessionState.Switching, is SessionState.Closing,
-            is SessionState.ClosingSwitch -> return@withContext
+            is SessionState.ClosingSwitch, is SessionState.Removing -> return@withContext
             SessionState.Idle, SessionState.Finished -> Unit
         }
         val loading = SessionState.Loading(++nextId, CompletableDeferred())
@@ -291,11 +428,12 @@ class GhostRuntime(
             val base = getBundled()
             if (sessionState !== loading) return@withContext
             val choicesRequest = ++choicesVersion
+            val reservedAtRead = reservedRemovals.toSet()
             val (choices, kinds, candidate) = withContext(ioDispatcher) {
                 val installed = installedGhosts?.list().orEmpty()
                 val selectedKinds = installed.associate { it.directoryId to EngineSelector.select(it) }
                 val saved = lastGhostStore?.read()
-                val restored = saved?.let {
+                val restored = saved?.takeUnless { it in reservedAtRead }?.let {
                     runCatching { installedGhosts?.validate(it) }.getOrNull()
                 }
                 Triple(installed, selectedKinds, restored)
@@ -306,6 +444,8 @@ class GhostRuntime(
                 availableChoiceKinds = kinds
                 filteredChoicesKey = null
             }
+            coldSelection = candidate?.directoryId?.takeUnless { it in reservedRemovals } ?: BUNDLED_GHOST_ID
+            publishSelectedGhost()
             activate(loading, candidate, base, language, previousName = null)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -348,8 +488,10 @@ class GhostRuntime(
     }
 
     private suspend fun offerSelection(
-        active: SessionState.Active, directoryId: String, manual: Boolean = false
+        active: SessionState.Active, directoryId: String, manual: Boolean = false, isCurrent: () -> Boolean = { true }
     ): ImportPromptResult {
+        if (!isCurrent()) return ImportPromptResult.Unavailable("Selection was superseded")
+        if (directoryId in reservedRemovals) return ImportPromptResult.Unavailable("Ghost is being removed")
         val request = ++selectionVersion
         val expectedImportEpoch = importEpoch.get()
         val candidate = try {
@@ -361,14 +503,14 @@ class GhostRuntime(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            val current = currentSelectionOwner(active, request, manual, expectedImportEpoch)
+            val current = currentSelectionOwner(active, request, manual, expectedImportEpoch, isCurrent)
                 ?: return ImportPromptResult.Unavailable(
                     "Selection was superseded"
                 )
             showError(current, error.message ?: "Invalid ghost")
             return ImportPromptResult.Unavailable("Installed ghost is unavailable")
         }
-        val current = currentSelectionOwner(active, request, manual, expectedImportEpoch)
+        val current = currentSelectionOwner(active, request, manual, expectedImportEpoch, isCurrent)
             ?: return ImportPromptResult.Unavailable(
                 "Selection was superseded"
             )
@@ -398,10 +540,11 @@ class GhostRuntime(
     }
 
     private fun currentSelectionOwner(
-        active: SessionState.Active, request: Long, manual: Boolean, expectedImportEpoch: Long
+        active: SessionState.Active, request: Long, manual: Boolean, expectedImportEpoch: Long,
+        isCurrent: () -> Boolean
     ): SessionState.Active? =
         (sessionState as? SessionState.Active)?.takeIf {
-            it.session === active.session && request == selectionVersion &&
+            it.session === active.session && request == selectionVersion && isCurrent() &&
                 (!manual || (!importRunning && importEpoch.get() == expectedImportEpoch))
         }
 
@@ -421,6 +564,7 @@ class GhostRuntime(
             if (importRunning) return@launch
             val active = sessionState as? SessionState.Active ?: return@launch
             val target = active.prompt?.descriptor ?: return@launch
+            if (target.directoryId in reservedRemovals) return@launch
             ++selectionVersion
             val from = active.session
             clearDialogue(from)
@@ -771,6 +915,7 @@ class GhostRuntime(
                         finishClose(current)
                     }
                 }
+                is SessionState.Removing -> { current.done.await(); close() }
                 is SessionState.ClosingSwitch, SessionState.Finished -> Unit
             }
         }
@@ -799,6 +944,24 @@ class GhostRuntime(
     }
 
     private suspend fun activate(
+        expected: SessionState,
+        target: GhostDescriptor?,
+        base: BundledGhost,
+        language: String,
+        previousName: String?
+    ) {
+        val drain = CompletableDeferred<Unit>()
+        activationDrains += drain
+        try {
+            val allowedTarget = target?.takeUnless { it.directoryId in reservedRemovals }
+            activateCandidate(expected, allowedTarget, base, language, previousName)
+        } finally {
+            activationDrains -= drain
+            drain.complete(Unit)
+        }
+    }
+
+    private suspend fun activateCandidate(
         expected: SessionState,
         target: GhostDescriptor?,
         base: BundledGhost,
@@ -845,8 +1008,23 @@ class GhostRuntime(
                     withContext(ioDispatcher) { NativeProfileDirectory.prepare(target.masterPath) }
                     if (sessionState !== expected) return
                     try {
-                        nativeHost.load(kind, target.masterPath, target.engineDeclaration.orEmpty())
-                    } catch (cancelled: CancellationException) { throw cancelled } catch (error: Exception) {
+                        unresolvedNativeDirectoryIds += target.directoryId
+                        nativeHost.load(kind, target.masterPath, target.engineDeclaration.orEmpty()).also { load ->
+                            when (load) {
+                                is NativeLoadResult.Loaded -> nativeDirectoryIds[load.lease] = target.directoryId
+                                is NativeLoadResult.Failed -> if (load.status == 0 || load.status == -1) {
+                                    unresolvedNativeDirectoryIds -= target.directoryId
+                                } else {
+                                    permanentlyUnresolvedIds += target.directoryId
+                                }
+                                is NativeLoadResult.Unresolved -> permanentlyUnresolvedIds += target.directoryId
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        permanentlyUnresolvedIds += target.directoryId
+                        throw cancelled
+                    } catch (error: Exception) {
+                        permanentlyUnresolvedIds += target.directoryId
                         nativeUnavailable = true
                         NativeLoadResult.Unresolved("Native load threw: ${error.message}")
                     }
@@ -886,8 +1064,17 @@ class GhostRuntime(
                         else Session(
                             ++nextId, descriptorGhost(target),
                             object : ShioriEngine {
-                                override suspend fun request(event: ShioriEvent): ShioriReply =
-                                    nativeHost.request(load.lease, event)
+                                override suspend fun request(event: ShioriEvent): ShioriReply = try {
+                                    nativeHost.request(load.lease, event).also {
+                                        check(nativeHost.availability.value != NativeAvailability.Quarantined) {
+                                            "Native ownership is quarantined"
+                                        }
+                                    }
+                                } finally {
+                                    if (nativeHost.availability.value == NativeAvailability.Quarantined) {
+                                        permanentlyUnresolvedIds += target.directoryId
+                                    }
+                                }
                             },
                             load.lease
                         )
@@ -961,7 +1148,11 @@ class GhostRuntime(
             val first = bootState.recordActivation(session.ghost.directoryId)
             if (!sameActive(session)) return
             if (session.isBundledDefault && first) bootState.consumeOnboarding()
-            lastGhostStore?.write(session.ghost.directoryId)
+            if (!sameActive(session)) return
+            lastGhostStore?.let { store ->
+                synchronized(store) { store.write(session.ghost.directoryId) }
+            }
+            coldSelection = session.ghost.directoryId
             val id = when {
                 first -> "OnFirstBoot"
                 previousName != null && error == null -> "OnGhostChanged"
@@ -1039,6 +1230,17 @@ class GhostRuntime(
     private suspend fun finishSwitch(switching: SessionState.Switching) {
         if (sessionState !== switching) return
         val from = switching.from
+        val drain = CompletableDeferred<Unit>()
+        switchDrain = drain
+        try {
+            continueSwitch(switching, from)
+        } finally {
+            if (switchDrain === drain) switchDrain = null
+            drain.complete(Unit)
+        }
+    }
+
+    private suspend fun continueSwitch(switching: SessionState.Switching, from: Session) {
         val unloading = SessionState.Switching(from, switching.to, Phase.Unloading)
         sessionState = unloading
         val outcome = from.lease?.let { shutdownSafely(it) }
@@ -1071,17 +1273,25 @@ class GhostRuntime(
         }
     }
 
-    private suspend fun finishClose(closing: SessionState.Closing, requestError: String? = null) {
+    private suspend fun finishClose(
+        closing: SessionState.Closing,
+        requestError: String? = null,
+        notifyDestroy: Boolean = true
+    ) {
         if (sessionState !== closing || closing.cleanupStarted) return
         closing.cleanupStarted = true
-        val cleanup = closing.session.lease?.let { shutdownSafely(it) }
-        if (sessionState !== closing) return
-        ticker?.cancel()
-        ticker = null
-        listOfNotNull(requestError, shutdownError(cleanup, closing.session.lease))
-            .forEach(logger::warning)
-        clearDialogue(closing.session)
-        finish()
+        try {
+            val cleanup = closing.session.lease?.let { shutdownSafely(it, notifyDestroy) }
+            if (sessionState !== closing) return
+            ticker?.cancel()
+            ticker = null
+            listOfNotNull(requestError, shutdownError(cleanup, closing.session.lease))
+                .forEach(logger::warning)
+            clearDialogue(closing.session)
+            finish()
+        } finally {
+            closing.done.complete(Unit)
+        }
     }
 
     private fun finish() {
@@ -1400,16 +1610,25 @@ class GhostRuntime(
 
     private suspend fun shutdownSafely(
         lease: NativeLease, notifyDestroy: Boolean = true
-    ): NativeShutdownResult = try {
-        if (nativeHost.availability.value == NativeAvailability.Quarantined) {
-            nativeUnavailable = true
-            NativeShutdownResult.Unresolved("Native ownership is quarantined")
-        } else nativeHost.shutdown(lease, notifyDestroy = notifyDestroy)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (error: Exception) {
-        nativeUnavailable = true
-        NativeShutdownResult.Unresolved("Native shutdown threw: ${error.message}")
+    ): NativeShutdownResult = withContext(NonCancellable) {
+        val result = try {
+            if (nativeHost.availability.value == NativeAvailability.Quarantined) {
+                NativeShutdownResult.Unresolved("Native ownership is quarantined")
+            } else nativeHost.shutdown(lease, notifyDestroy = notifyDestroy)
+        } catch (error: Exception) {
+            NativeShutdownResult.Unresolved("Native shutdown threw: ${error.message}")
+        }
+        nativeDirectoryIds.remove(lease)?.let { id ->
+            val released = result == NativeShutdownResult.Completed ||
+                (result is NativeShutdownResult.Failed && nativeHost.availability.value == NativeAvailability.Available)
+            if (released && id !in permanentlyUnresolvedIds) {
+                unresolvedNativeDirectoryIds -= id
+            } else {
+                permanentlyUnresolvedIds += id
+            }
+        }
+        if (result is NativeShutdownResult.Unresolved) nativeUnavailable = true
+        result
     }
 
     private fun shutdownError(result: NativeShutdownResult?, lease: NativeLease?): String? =

@@ -6,8 +6,10 @@ import com.cattailsw.nanidroid.runtime.InstallEventSink
 import com.cattailsw.nanidroid.runtime.StageState
 import java.io.InputStream
 import java.util.UUID
+import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,14 +21,15 @@ import kotlinx.coroutines.withContext
 class ImportCoordinator(
     private val importer: GhostImporter,
     private val runtime: GhostRuntime,
-    private val scope: CoroutineScope,
+    private val scope: CoroutineScope
 ) {
     private val mutableState = MutableStateFlow<ImportState>(ImportState.Idle)
     val state: StateFlow<ImportState> = mutableState
     private var running: Job? = null
     private var pickingSink: InstallEventSink? = null
-    /** A deferred prompt whose result the user already closed; offered once the runtime is Active. */
-    @Volatile private var acknowledgedPrompt: String? = null
+
+    /** A stage offer whose result the user closed before the prompt was shown. */
+    @Volatile private var acknowledgedPrompt: ImportState.Completed? = null
 
     init {
         scope.launch {
@@ -36,18 +39,20 @@ class ImportCoordinator(
                 if (stage == StageState.Finished) {
                     // A finished session's result is not reopened by a later launch in this process.
                     acknowledgedPrompt = null
-                    if (completed != null) mutableState.compareAndSet(completed, ImportState.Idle)
+                    if (completed?.origin == ImportOrigin.STAGE) mutableState.compareAndSet(completed, ImportState.Idle)
                     return@collect
                 }
-                acknowledgedPrompt?.let { id ->
+                acknowledgedPrompt?.let { prompt ->
                     if (ready != null && mutableState.value == ImportState.Idle &&
-                        runtime.offerImportedGhost(id) != ImportPromptResult.Deferred) {
-                        acknowledgedPrompt = null
+                        prompt.promptResult == ImportPromptResult.Deferred
+                    ) {
+                        offerPrompt(prompt)
                     }
                 }
                 if (completed != null && completed.pendingPrompt) {
                     if (completed.promptResult == ImportPromptResult.Shown &&
-                        ready?.switchPrompt?.directoryId != completed.pendingDirectoryId) {
+                        ready?.switchPrompt?.directoryId != completed.pendingDirectoryId
+                    ) {
                         // Dismissing or confirming the prompt completes the attempt.
                         mutableState.compareAndSet(completed, ImportState.Idle)
                     } else if (ready != null && completed.promptResult == ImportPromptResult.Deferred) {
@@ -58,40 +63,48 @@ class ImportCoordinator(
         }
     }
 
-    fun beginPicking(): String? {
-        if (mutableState.value is ImportState.Picking || mutableState.value is ImportState.Running) return null
-        acknowledgedPrompt = null
+    fun beginPicking(origin: ImportOrigin = ImportOrigin.STAGE): String? {
+        val current = state.value
+        if (current is ImportState.Picking || current is ImportState.Running ||
+            (current is ImportState.Completed && current.origin != origin)
+        ) return null
+        if (origin == ImportOrigin.STAGE) acknowledgedPrompt = null
         val id = UUID.randomUUID().toString()
-        pickingSink = runtime.beginImportEvents()
-        mutableState.value = ImportState.Picking(id)
+        pickingSink = if (origin == ImportOrigin.STAGE) runtime.beginImportEvents() else null
+        mutableState.value = ImportState.Picking(id, origin)
         return id
     }
 
     /** Admit only a never-started picker restored after process recreation. */
-    fun restorePicking(attemptId: String): Boolean {
+    fun restorePicking(attemptId: String, origin: ImportOrigin = ImportOrigin.STAGE): Boolean {
         if (attemptId.isBlank() || mutableState.value != ImportState.Idle) return false
+        if (origin == ImportOrigin.STAGE) acknowledgedPrompt = null
         pickingSink = null
-        mutableState.value = ImportState.Picking(attemptId)
+        mutableState.value = ImportState.Picking(attemptId, origin)
         return true
     }
 
-    fun abandonPicking(attemptId: String) {
-        if ((mutableState.value as? ImportState.Picking)?.attemptId != attemptId) return
+    fun abandonPicking(attemptId: String, origin: ImportOrigin = ImportOrigin.STAGE) {
+        if (mutableState.value != ImportState.Picking(attemptId, origin)) return
         pickingSink = null
         mutableState.value = ImportState.Idle
     }
 
-    fun acceptResult(attemptId: String, openSource: (() -> InputStream)?) {
-        if ((mutableState.value as? ImportState.Picking)?.attemptId != attemptId) return
+    fun acceptResult(
+        attemptId: String,
+        origin: ImportOrigin,
+        openSource: (() -> InputStream)?
+    ) {
+        if (mutableState.value != ImportState.Picking(attemptId, origin)) return
         val sink = pickingSink
         pickingSink = null
         if (openSource == null) {
             mutableState.value = ImportState.Idle
             return
         }
-        mutableState.value = ImportState.Running(attemptId)
-        runtime.setImportRunning(true)
-        running = scope.launch {
+        mutableState.value = ImportState.Running(attemptId, origin)
+        if (origin == ImportOrigin.STAGE) runtime.setImportRunning(true)
+        running = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var beginSent = false
             val outcome = try {
                 importer.importArchive(openSource) { metadata ->
@@ -104,59 +117,93 @@ class ImportCoordinator(
                 ImportOutcome.Cancelled
             }
             withContext(NonCancellable) {
-                runtime.setImportRunning(false)
-                if ((mutableState.value as? ImportState.Running)?.attemptId != attemptId) return@withContext
+                if (origin == ImportOrigin.STAGE) runtime.setImportRunning(false)
+                if (mutableState.value != ImportState.Running(attemptId, origin)) return@withContext
                 when (outcome) {
                     is ImportOutcome.Installed -> sink?.emit("OnInstallComplete", references(outcome.directoryId))
                     is ImportOutcome.Refused -> sink?.emit("OnInstallRefuse")
                     is ImportOutcome.Failed -> sink?.emit("OnInstallFailure")
                     ImportOutcome.Cancelled -> if (beginSent) sink?.emit("OnInstallFailure")
                 }
-                val completed = ImportState.Completed(attemptId, outcome,
+                val completed = ImportState.Completed(
+                    attemptId, outcome,
                     pendingDirectoryId = (outcome as? ImportOutcome.Installed)?.directoryId,
-                    pendingPrompt = outcome is ImportOutcome.Installed)
+                    pendingPrompt = origin == ImportOrigin.STAGE && outcome is ImportOutcome.Installed,
+                    origin = origin
+                )
                 mutableState.value = completed
                 // Checked after publishing Completed so a concurrent Finished cannot leave it behind.
-                if (runtime.state.value == StageState.Finished) {
+                if (origin == ImportOrigin.STAGE && runtime.state.value == StageState.Finished) {
                     mutableState.compareAndSet(completed, ImportState.Idle)
                     return@withContext
                 }
-                if (outcome is ImportOutcome.Installed) {
-                    runtime.refreshInstalledChoices()
-                    offerPrompt(completed)
+                val stage = runtime.state.value
+                if (outcome is ImportOutcome.Installed &&
+                    (origin == ImportOrigin.STAGE || stage == StageState.Loading || stage is StageState.Ready)
+                ) {
+                    try {
+                        runtime.refreshInstalledChoices()
+                    } catch (error: Exception) {
+                        Logger.getLogger(javaClass.name).warning("Unable to refresh installed ghosts: ${error.message}")
+                    }
+                    if (completed.pendingPrompt) offerPrompt(completed)
                 }
             }
         }
     }
 
-    fun cancelBeforePublication() {
-        if (mutableState.value is ImportState.Running) running?.cancel()
+    fun acceptResult(attemptId: String, openSource: (() -> InputStream)?) =
+        acceptResult(attemptId, ImportOrigin.STAGE, openSource)
+
+    fun cancelBeforePublication(attemptId: String, origin: ImportOrigin) {
+        if (mutableState.value == ImportState.Running(attemptId, origin)) running?.cancel()
     }
 
-    fun acknowledge(attemptId: String) {
+    internal fun cancelBeforePublication() {
+        val current = state.value as? ImportState.Running ?: return
+        cancelBeforePublication(current.attemptId, ImportOrigin.STAGE)
+    }
+
+    fun invalidateDeferredPrompt(directoryId: String) {
+        if (acknowledgedPrompt?.pendingDirectoryId == directoryId) acknowledgedPrompt = null
+        val current = state.value as? ImportState.Completed ?: return
+        if (current.pendingPrompt && current.pendingDirectoryId == directoryId) {
+            mutableState.compareAndSet(current, current.copy(pendingPrompt = false, promptResult = null))
+        }
+    }
+
+    fun acknowledge(attemptId: String, origin: ImportOrigin = ImportOrigin.STAGE) {
         val completed = mutableState.value as? ImportState.Completed ?: return
-        if (completed.attemptId != attemptId) return
-        if (completed.pendingPrompt && completed.promptResult == ImportPromptResult.Deferred) {
-            acknowledgedPrompt = completed.pendingDirectoryId
+        if (completed.attemptId != attemptId || completed.origin != origin) return
+        if (completed.pendingPrompt && completed.promptResult != ImportPromptResult.Shown) {
+            acknowledgedPrompt = completed
         }
         mutableState.value = ImportState.Idle
     }
 
     private suspend fun offerPrompt(completed: ImportState.Completed) {
         val id = completed.pendingDirectoryId ?: return
+        if (!ownsPrompt(completed)) return
         if (runtime.state.value == StageState.Finished) {
             mutableState.compareAndSet(completed, ImportState.Idle)
+            if (acknowledgedPrompt == completed) acknowledgedPrompt = null
             return
         }
-        val disposition = runtime.offerImportedGhost(id)
-        val current = mutableState.value as? ImportState.Completed ?: return
-        if (current.attemptId != completed.attemptId || !current.pendingPrompt) return
-        mutableState.value = current.copy(
-            pendingPrompt = disposition == ImportPromptResult.Deferred ||
-                disposition == ImportPromptResult.Shown,
-            promptResult = disposition,
+        val disposition = runtime.offerImportedGhost(id) { ownsPrompt(completed) }
+        val deferred = disposition == ImportPromptResult.Deferred
+        val updated = completed.copy(
+            pendingPrompt = deferred || disposition == ImportPromptResult.Shown,
+            promptResult = disposition
         )
+        if (acknowledgedPrompt == completed) {
+            acknowledgedPrompt = updated.takeIf { deferred }
+        } else {
+            mutableState.compareAndSet(completed, updated)
+        }
     }
+
+    private fun ownsPrompt(completed: ImportState.Completed) =
+        mutableState.value == completed || acknowledgedPrompt == completed
 
     private fun references(id: String) = listOf("ghost", id, id)
 }
