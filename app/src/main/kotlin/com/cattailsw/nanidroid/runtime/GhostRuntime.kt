@@ -190,6 +190,7 @@ class GhostRuntime(
     private val mutableSelectedGhostId = MutableStateFlow(BUNDLED_GHOST_ID)
     val selectedGhostId: StateFlow<String> = mutableSelectedGhostId
     private var coldSelection = BUNDLED_GHOST_ID
+    private var refreshColdSelectionOnFinish = false
     private var sessionState: SessionState = SessionState.Idle
         set(value) {
             field = value
@@ -302,7 +303,7 @@ class GhostRuntime(
             is SessionState.Closing -> current.session.ghost.directoryId
             is SessionState.ClosingSwitch -> current.from.ghost.directoryId
             is SessionState.Removing -> BUNDLED_GHOST_ID
-            else -> coldSelection
+            else -> coldSelection.takeUnless { it in reservedRemovals } ?: BUNDLED_GHOST_ID
         }
     }
 
@@ -316,7 +317,7 @@ class GhostRuntime(
             }
         }
         if (sessionState !== before || nextId != generation) return@withContext
-        coldSelection = saved?.takeUnless { it in reservedRemovals } ?: BUNDLED_GHOST_ID
+        coldSelection = saved ?: BUNDLED_GHOST_ID
         publishSelectedGhost()
     }
 
@@ -393,7 +394,10 @@ class GhostRuntime(
             if (sessionState !== removing) return
             val base = getBundled()
             if (sessionState === removing) {
-                activate(removing, null, base, currentLanguage, previousName = from.ghost.name)
+                activate(
+                    removing, null, base, currentLanguage,
+                    previousName = from.ghost.name, persistSelection = false
+                )
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -429,14 +433,14 @@ class GhostRuntime(
             if (sessionState !== loading) return@withContext
             val choicesRequest = ++choicesVersion
             val reservedAtRead = reservedRemovals.toSet()
-            val (choices, kinds, candidate) = withContext(ioDispatcher) {
+            val (choices, kinds, restoration) = withContext(ioDispatcher) {
                 val installed = installedGhosts?.list().orEmpty()
                 val selectedKinds = installed.associate { it.directoryId to EngineSelector.select(it) }
                 val saved = lastGhostStore?.read()
                 val restored = saved?.takeUnless { it in reservedAtRead }?.let {
                     runCatching { installedGhosts?.validate(it) }.getOrNull()
                 }
-                Triple(installed, selectedKinds, restored)
+                Triple(installed, selectedKinds, saved to restored)
             }
             if (sessionState !== loading) return@withContext
             if (choicesRequest == choicesVersion) {
@@ -444,9 +448,11 @@ class GhostRuntime(
                 availableChoiceKinds = kinds
                 filteredChoicesKey = null
             }
-            coldSelection = candidate?.directoryId?.takeUnless { it in reservedRemovals } ?: BUNDLED_GHOST_ID
+            val (saved, candidate) = restoration
+            val reservedSelection = saved != null && (saved in reservedAtRead || saved in reservedRemovals)
+            coldSelection = candidate?.directoryId?.takeUnless { reservedSelection } ?: BUNDLED_GHOST_ID
             publishSelectedGhost()
-            activate(loading, candidate, base, language, previousName = null)
+            activate(loading, candidate, base, language, previousName = null, persistSelection = !reservedSelection)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -948,13 +954,17 @@ class GhostRuntime(
         target: GhostDescriptor?,
         base: BundledGhost,
         language: String,
-        previousName: String?
+        previousName: String?,
+        persistSelection: Boolean = true
     ) {
         val drain = CompletableDeferred<Unit>()
         activationDrains += drain
         try {
             val allowedTarget = target?.takeUnless { it.directoryId in reservedRemovals }
-            activateCandidate(expected, allowedTarget, base, language, previousName)
+            activateCandidate(
+                expected, allowedTarget, base, language, previousName,
+                persistSelection = persistSelection && allowedTarget === target
+            )
         } finally {
             activationDrains -= drain
             drain.complete(Unit)
@@ -966,7 +976,8 @@ class GhostRuntime(
         target: GhostDescriptor?,
         base: BundledGhost,
         language: String,
-        previousName: String?
+        previousName: String?,
+        persistSelection: Boolean
     ) {
         val bundledTarget = target == null || (
             target.directoryId == base.directoryId &&
@@ -1124,6 +1135,7 @@ class GhostRuntime(
             }
             settleVisuals(session)
             if (sessionState !== expected) return
+            refreshColdSelectionOnFinish = !persistSelection
             sessionState = SessionState.Active(
                 session, prompt = (expected as? SessionState.Active)?.prompt,
                 error = error
@@ -1149,10 +1161,12 @@ class GhostRuntime(
             if (!sameActive(session)) return
             if (session.isBundledDefault && first) bootState.consumeOnboarding()
             if (!sameActive(session)) return
-            lastGhostStore?.let { store ->
-                synchronized(store) { store.write(session.ghost.directoryId) }
+            if (persistSelection) {
+                lastGhostStore?.let { store ->
+                    synchronized(store) { store.write(session.ghost.directoryId) }
+                }
+                coldSelection = session.ghost.directoryId
             }
-            coldSelection = session.ghost.directoryId
             val id = when {
                 first -> "OnFirstBoot"
                 previousName != null && error == null -> "OnGhostChanged"
@@ -1262,7 +1276,11 @@ class GhostRuntime(
             return
         }
         if (failure != null) {
-            activate(loading, null, base, currentLanguage, previousName = from.ghost.name)
+            activate(
+                loading, null, base, currentLanguage, previousName = from.ghost.name,
+                persistSelection = from.ghost.directoryId !in reservedRemovals &&
+                    switching.to.directoryId !in reservedRemovals
+            )
             val active = sessionState as? SessionState.Active
             if (active != null) {
                 sessionState = SessionState.Active(active.session, error = failure)
@@ -1294,9 +1312,20 @@ class GhostRuntime(
         }
     }
 
-    private fun finish() {
+    private suspend fun finish() {
+        val refreshColdSelection = refreshColdSelectionOnFinish
+        refreshColdSelectionOnFinish = false
         sessionState = SessionState.Finished
         mutableState.value = StageState.Finished
+        if (refreshColdSelection) {
+            try {
+                refreshSelectedGhost()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                logger.warning("Unable to refresh saved ghost selection: ${error.message}")
+            }
+        }
     }
 
     private fun ensureTicker() {
