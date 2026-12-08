@@ -10,6 +10,7 @@ import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -20,7 +21,9 @@ class ManageSpaceStore(
     private val applicationScope: CoroutineScope,
     private val importPicker: ImportPickerPort,
     private val clearAllDataPort: ClearAllDataPort,
-    observationScope: CoroutineScope = applicationScope
+    private val observationScope: CoroutineScope = applicationScope,
+    private val ownsAttempt: (String) -> Boolean = { true },
+    ownedAttempt: StateFlow<String?>? = null
 ) {
     private val lock = Any()
     private val logger = Logger.getLogger(ManageSpaceStore::class.java.name)
@@ -30,6 +33,8 @@ class ManageSpaceStore(
     val state: StateFlow<ManageSpaceState> = mutableState
     private var version = 0L
     private var scanGeneration = 0L
+    private var scanJob: Job? = null
+    private var seenInstallVersion = importCoordinator.installationVersion.value
 
     init {
         observationScope.launch {
@@ -37,6 +42,24 @@ class ManageSpaceStore(
         }
         observationScope.launch {
             importCoordinator.state.collect(::onImportChanged)
+        }
+        ownedAttempt?.let { flow ->
+            observationScope.launch {
+                flow.collect { onImportChanged(importCoordinator.state.value) }
+            }
+        }
+        observationScope.launch {
+            importCoordinator.installationVersion.collect { version ->
+                val shouldRefresh = synchronized(lock) {
+                    if (version > seenInstallVersion) {
+                        seenInstallVersion = version
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRefresh) refresh()
+            }
         }
         observationScope.launch {
             coordinator.removingDirectoryId.collect { synchronized(lock) { syncOperations() } }
@@ -155,22 +178,21 @@ class ManageSpaceStore(
 
     private fun onImportChanged(import: ImportState) = synchronized(lock) {
         syncOperations()
-        if (import is ImportState.Completed) {
+        if (import is ImportState.Completed && import.origin == ImportOrigin.MANAGE_SPACE &&
+            ownsAttempt(import.attemptId)
+        ) {
             val outcome = import.outcome
-            if (import.origin == ImportOrigin.MANAGE_SPACE) {
-                update {
-                    copy(
-                        message = when (outcome) {
-                            is ImportOutcome.Installed -> SpaceMessage.ImportInstalled(outcome.directoryId)
-                            is ImportOutcome.Refused -> SpaceMessage.ImportRefused(outcome.directoryId)
-                            is ImportOutcome.Failed -> SpaceMessage.ImportFailed
-                            ImportOutcome.Cancelled -> SpaceMessage.ImportCancelled
-                        }
-                    )
-                }
-                importCoordinator.acknowledge(import.attemptId, import.origin)
+            update {
+                copy(
+                    message = when (outcome) {
+                        is ImportOutcome.Installed -> SpaceMessage.ImportInstalled(outcome.directoryId)
+                        is ImportOutcome.Refused -> SpaceMessage.ImportRefused(outcome.directoryId)
+                        is ImportOutcome.Failed -> SpaceMessage.ImportFailed
+                        ImportOutcome.Cancelled -> SpaceMessage.ImportCancelled
+                    }
+                )
             }
-            if (outcome is ImportOutcome.Installed) refresh()
+            importCoordinator.acknowledge(import.attemptId, import.origin)
         }
     }
 
@@ -190,11 +212,16 @@ class ManageSpaceStore(
     }
 
     private fun refresh() {
-        val generation = synchronized(lock) {
+        val generation: Long
+        val previous: Job?
+        synchronized(lock) {
+            previous = scanJob
+            scanJob = null
             update { copy(isLoading = true) }
-            ++scanGeneration
+            generation = ++scanGeneration
         }
-        applicationScope.launch {
+        previous?.cancel()
+        val job = observationScope.launch {
             try {
                 val snapshot = coordinator.scan()
                 synchronized(lock) {
@@ -211,6 +238,15 @@ class ManageSpaceStore(
                 }
             }
         }
+        var stale = false
+        synchronized(lock) {
+            if (generation == scanGeneration) {
+                if (job.isActive) scanJob = job
+            } else {
+                stale = true
+            }
+        }
+        if (stale) job.cancel()
     }
 
     private fun update(reducer: ManageSpaceState.() -> ManageSpaceState) = synchronized(lock) {

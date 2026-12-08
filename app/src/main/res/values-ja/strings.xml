@@ -10,6 +10,7 @@
     <string name="stage_show_bounds">タッチ範囲を表示</string>
     <string name="stage_bounds_on">タッチ範囲の表示はオン</string>
     <string name="stage_bounds_off">タッチ範囲の表示はオフ</string>
+    <string name="stage_import_foreign_busy">別のインポートが実行中です。</string>
     <string name="manage_space_title">ストレージを管理</string>
     <string name="manage_space_back">戻る</string>
     <string name="manage_space_import_nar">.nar をインポート</string>

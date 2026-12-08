@@ -11,6 +11,7 @@
     <string name="stage_show_bounds">Show touch bounds</string>
     <string name="stage_bounds_on">Touch bounds on</string>
     <string name="stage_bounds_off">Touch bounds off</string>
+    <string name="stage_import_foreign_busy">Another import is in progress.</string>
     <string name="manage_space_title">Manage space</string>
     <string name="manage_space_back">Navigate up</string>
     <string name="manage_space_import_nar">Import .nar</string>

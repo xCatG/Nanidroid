@@ -2,6 +2,7 @@ package com.cattailsw.nanidroid.space
 
 import com.cattailsw.nanidroid.install.ImportCoordinator
 import com.cattailsw.nanidroid.runtime.GhostRuntime
+import com.cattailsw.nanidroid.util.bestEffort
 import java.util.logging.Level
 import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
@@ -26,7 +27,7 @@ class GhostSpaceCoordinator(
     val selectedGhostId: StateFlow<String> = runtime.selectedGhostId
 
     suspend fun scan(): GhostStorageSnapshot = storage.scan().also {
-        refresh("Unable to refresh selected ghost") { runtime.refreshSelectedGhost() }
+        bestEffort(logger, "Unable to refresh selected ghost") { runtime.refreshSelectedGhost() }
     }
 
     suspend fun removeGhost(directoryId: String, expectedIncarnation: Long): RemovalOutcome = removals.withLock {
@@ -43,8 +44,8 @@ class GhostSpaceCoordinator(
                 withContext(NonCancellable) { runtime.releaseRemoval(directoryId) }
             }
             if (outcome == RemovalOutcome.Removed) {
-                refresh("Unable to refresh the ghost list") { runtime.refreshInstalledChoices() }
-                refresh("Unable to refresh selected ghost") { runtime.refreshSelectedGhost() }
+                bestEffort(logger, "Unable to refresh the ghost list") { runtime.refreshInstalledChoices() }
+                bestEffort(logger, "Unable to refresh selected ghost") { runtime.refreshSelectedGhost() }
             }
             outcome
         } catch (cancelled: CancellationException) {
@@ -54,16 +55,6 @@ class GhostSpaceCoordinator(
             RemovalOutcome.Failed
         } finally {
             mutableRemovingDirectoryId.value = null
-        }
-    }
-
-    private suspend fun refresh(message: String, action: suspend () -> Unit) {
-        try {
-            action()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            logger.log(Level.WARNING, message, error)
         }
     }
 }

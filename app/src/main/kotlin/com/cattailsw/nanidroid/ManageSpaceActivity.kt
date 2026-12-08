@@ -5,7 +5,6 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.Lifecycle
@@ -18,27 +17,21 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.cattailsw.nanidroid.space.ClearAllDataPort
 import com.cattailsw.nanidroid.space.ManageSpaceAction
+import com.cattailsw.nanidroid.ui.ActivityImportPicker
 import com.cattailsw.nanidroid.ui.ManageSpaceScreen
 import com.cattailsw.nanidroid.ui.ManageSpaceViewModel
 import com.cattailsw.nanidroid.ui.NanidroidTheme
-import java.io.IOException
 import kotlinx.coroutines.launch
 
 class ManageSpaceActivity : ComponentActivity() {
-    private val importHost = Any()
     private var stoppedOnce = false
-
-    private val documentPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val resolver = application.contentResolver
-        viewModel.submitPickerResult(
-            uri?.let { selected ->
-                {
-                    if (selected.scheme != "content") throw IOException("Unsupported document URI")
-                    resolver.openInputStream(selected) ?: throw IOException("Unable to read document")
-                }
-            }
-        )
-    }
+    private val importPicker = ActivityImportPicker(
+        activity = this,
+        onStartHost = { viewModel.onImportActivityStart(it) },
+        onSetStarted = { host, started -> viewModel.setImportActivityStarted(host, started) },
+        onStopNotChangingConfig = { viewModel.cancelRunningOnStop() },
+        onSubmitResult = { viewModel.submitPickerResult(it) }
+    )
 
     private val viewModel: ManageSpaceViewModel by viewModels {
         val app = application as NanidroidApplication
@@ -66,7 +59,7 @@ class ManageSpaceActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.pickerEvents.collect {
-                    viewModel.launchImport { documentPicker.launch(arrayOf("*/*")) }
+                    viewModel.launchImport { importPicker.launch() }
                 }
             }
         }
@@ -87,7 +80,7 @@ class ManageSpaceActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        viewModel.onImportActivityStart(importHost)
+        importPicker.onStart()
         if (stoppedOnce) {
             stoppedOnce = false
             viewModel.dispatch(ManageSpaceAction.Refresh)
@@ -96,8 +89,7 @@ class ManageSpaceActivity : ComponentActivity() {
 
     override fun onStop() {
         stoppedOnce = !isChangingConfigurations
-        viewModel.setImportActivityStarted(importHost, false)
-        if (!isChangingConfigurations) viewModel.cancelRunningOnStop()
+        importPicker.onStop(isChangingConfigurations)
         super.onStop()
     }
 }

@@ -207,7 +207,8 @@ fun GhostStage(
     interactionActive: Boolean = true,
     versionName: String = "Unknown",
     notices: List<Notice> = emptyList(),
-    onClaimHostUiRequest: (Long) -> HostUiCommand? = { null }
+    onClaimHostUiRequest: (Long) -> HostUiCommand? = { null },
+    importForeignBusy: Boolean = false
 ) {
     val view = LocalView.current
     val debugBuild = view.context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
@@ -387,6 +388,12 @@ fun GhostStage(
                                     )
                                     else -> {
                                         if (importInterrupted) Text("Import interrupted. Please try again.")
+                                        if (importState == ImportState.Idle && importForeignBusy) {
+                                            Text(
+                                                stringResource(R.string.stage_import_foreign_busy),
+                                                Modifier.testTag("import-foreign-busy")
+                                            )
+                                        }
                                         state.installedGhosts.forEach { ghost ->
                                             TextButton(
                                                 onClick = {
@@ -429,6 +436,7 @@ fun GhostStage(
                             if (importState == ImportState.Idle) {
                                 TextButton(
                                     onClick = { showGhosts = false; onImport() },
+                                    enabled = !importForeignBusy,
                                     modifier = Modifier.semantics { contentDescription = "Import .nar" }
                                         .testTag("import-action")
                                 ) { Text("Import .nar") }

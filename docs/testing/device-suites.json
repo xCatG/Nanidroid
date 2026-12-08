@@ -995,6 +995,14 @@
     },
     {
       "class": "com.cattailsw.nanidroid.ui.GhostImportUiTest",
+      "method": "foreignBusyDisablesImportActionAndShowsNoticeUntilCleared",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Bundled or invocation-owned synthetic data; no private fixture arguments",
+      "reason": "Deterministic bundled/synthetic regression"
+    },
+    {
+      "class": "com.cattailsw.nanidroid.ui.GhostImportUiTest",
       "method": "idleGhostsFlowLaunchesImportOnce",
       "suite": "self-contained",
       "requiredArguments": [],

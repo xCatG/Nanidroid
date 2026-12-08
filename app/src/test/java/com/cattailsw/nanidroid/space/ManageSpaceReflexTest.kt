@@ -22,12 +22,23 @@ import com.cattailsw.nanidroid.runtime.NativePort
 import com.cattailsw.nanidroid.runtime.StageState
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -433,17 +444,251 @@ class ManageSpaceReflexTest {
         assertEquals(RemovalOutcome.Removed, fixture.remove("second"))
     }
 
+    @Test
+    fun multipleLiveStoresConvergeOnLatestGhostListAndOnlyOwnerAcknowledges() = runTest {
+        val fixture = RuntimeFixture(folder.newFolder(), this, saved = "visitor")
+        var ownedId: String? = null
+        val (ownerStore, ownerDriver) = fixture.store(this, ownsAttempt = { it == ownedId })
+        val gateableDispatcher = GateableDispatcher(StandardTestDispatcher(testScheduler))
+        val observerScope = CoroutineScope(SupervisorJob() + gateableDispatcher)
+        val observerStore = ManageSpaceStore(
+            fixture.coordinator,
+            fixture.imports,
+            backgroundScope,
+            ImportPickerPort {},
+            ClearAllDataPort { error("Unexpected reset") },
+            observationScope = observerScope,
+            ownsAttempt = { false }
+        )
+        val observerDriver = ReflexTestDriver(this, observerStore.state, observerStore::introspection)
+        ownerDriver.settle { !it.isLoading }
+        observerDriver.settle { !it.isLoading }
+
+        // Gate the observer's collector after its initial scan has settled, then run an entire Manage Space import.
+        gateableDispatcher.paused = true
+        val id = requireNotNull(fixture.imports.beginPicking(ImportOrigin.MANAGE_SPACE))
+        ownedId = id
+        fixture.imports.acceptResult(id, ImportOrigin.MANAGE_SPACE) { testNar("incoming").inputStream() }
+        ownerDriver.settle { !it.isLoading && it.ghosts.any { ghost -> ghost.directoryId == "incoming" } }
+
+        assertEquals(SpaceMessage.ImportInstalled("incoming"), ownerStore.state.value.message)
+        assertEquals(ImportState.Idle, fixture.imports.state.value)
+        assertFalse(observerStore.state.value.ghosts.any { ghost -> ghost.directoryId == "incoming" })
+
+        // Release the delayed collector; both stores converge and only the owner reports the result.
+        gateableDispatcher.paused = false
+        gateableDispatcher.flush()
+        observerDriver.settle { !it.isLoading && it.ghosts.any { ghost -> ghost.directoryId == "incoming" } }
+
+        assertTrue(ownerStore.state.value.ghosts.any { it.directoryId == "incoming" })
+        assertTrue(observerStore.state.value.ghosts.any { it.directoryId == "incoming" })
+        assertNull(observerStore.state.value.message)
+        assertEquals(SpaceMessage.ImportInstalled("incoming"), ownerStore.state.value.message)
+        observerScope.cancel()
+    }
+
+    @Test
+    fun delayedFirstVersionCollectorEmissionStillTriggersRefresh() = runTest {
+        val fixture = RuntimeFixture(folder.newFolder(), this, saved = "visitor")
+        var ownedId: String? = null
+        val (ownerStore, ownerDriver) = fixture.store(this, ownsAttempt = { it == ownedId })
+        ownerDriver.settle { !it.isLoading }
+
+        // Pause the observer dispatcher BEFORE construction so its first installationVersion emission
+        // cannot run until after the initial scan settles AND the Manage Space import finishes.
+        val gateableDispatcher = GateableDispatcher(StandardTestDispatcher(testScheduler))
+        gateableDispatcher.paused = true
+        val observerScope = CoroutineScope(SupervisorJob() + gateableDispatcher)
+        val observerStore = ManageSpaceStore(
+            fixture.coordinator,
+            fixture.imports,
+            backgroundScope,
+            ImportPickerPort {},
+            ClearAllDataPort { error("Unexpected reset") },
+            observationScope = observerScope,
+            ownsAttempt = { false }
+        )
+        val observerDriver = ReflexTestDriver(this, observerStore.state, observerStore::introspection)
+
+        // Drain only the initial refresh() coroutine while holding back all init collectors.
+        while (observerStore.state.value.isLoading) {
+            gateableDispatcher.flushLast()
+            runCurrent()
+        }
+        assertFalse(observerStore.state.value.ghosts.any { it.directoryId == "incoming" })
+
+        val id = requireNotNull(fixture.imports.beginPicking(ImportOrigin.MANAGE_SPACE))
+        ownedId = id
+        fixture.imports.acceptResult(id, ImportOrigin.MANAGE_SPACE) { testNar("incoming").inputStream() }
+        ownerDriver.settle { !it.isLoading && it.ghosts.any { ghost -> ghost.directoryId == "incoming" } }
+        assertEquals(ImportState.Idle, fixture.imports.state.value)
+        assertFalse(observerStore.state.value.ghosts.any { it.directoryId == "incoming" })
+
+        // Release the held-back collectors: installationVersion's VERY FIRST emission is 1 (> 0),
+        // which must trigger a refresh (would fail if drop(1) were used).
+        gateableDispatcher.paused = false
+        gateableDispatcher.flush()
+        observerDriver.settle { !it.isLoading && it.ghosts.any { ghost -> ghost.directoryId == "incoming" } }
+
+        assertTrue(observerStore.state.value.ghosts.any { it.directoryId == "incoming" })
+        assertNull(observerStore.state.value.message)
+        assertEquals(SpaceMessage.ImportInstalled("incoming"), ownerStore.state.value.message)
+        observerScope.cancel()
+    }
+
+    @Test
+    fun newScanCancelsSupersededScanAndNeverPublishesStaleRowsOrScanFailed() = runTest {
+        val scans = AtomicInteger(0)
+        val firstScanEntered = CompletableDeferred<Unit>()
+        val releaseFirstScan = CompletableDeferred<Unit>()
+        val firstScanCancelled = AtomicBoolean(false)
+        val fixture = RuntimeFixture(
+            folder.newFolder(),
+            this,
+            saved = "visitor",
+            ensureBundled = {
+                if (scans.incrementAndGet() == 1) {
+                    firstScanEntered.complete(Unit)
+                    try {
+                        releaseFirstScan.await()
+                    } catch (cancelled: CancellationException) {
+                        firstScanCancelled.set(true)
+                        throw cancelled
+                    }
+                }
+            }
+        )
+        val (store, _) = fixture.store(this)
+        runCurrent()
+        assertTrue(firstScanEntered.isCompleted)
+        assertTrue(store.state.value.isLoading)
+
+        val id = requireNotNull(fixture.imports.beginPicking(ImportOrigin.STAGE))
+        fixture.imports.acceptResult(id, ImportOrigin.STAGE) { testNar("incoming").inputStream() }
+        runCurrent()
+
+        assertTrue(firstScanCancelled.get())
+        assertFalse(store.state.value.isLoading)
+        assertNull(store.state.value.message)
+        assertTrue(store.state.value.ghosts.any { it.directoryId == "incoming" })
+
+        releaseFirstScan.complete(Unit)
+        runCurrent()
+        assertNull(store.state.value.message)
+        assertTrue(store.state.value.ghosts.any { it.directoryId == "incoming" })
+    }
+
+    @Test
+    fun cancellingObservationScopeCancelsInFlightScanPromptly() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = AtomicBoolean(false)
+        val fixture = RuntimeFixture(
+            folder.newFolder(),
+            this,
+            saved = "visitor",
+            ensureBundled = {
+                entered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } catch (e: CancellationException) {
+                    cancelled.set(true)
+                    throw e
+                }
+            }
+        )
+        val observationScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        ManageSpaceStore(
+            fixture.coordinator,
+            fixture.imports,
+            backgroundScope,
+            ImportPickerPort {},
+            ClearAllDataPort { error("Unexpected reset") },
+            observationScope = observationScope
+        )
+        runCurrent()
+        assertTrue(entered.isCompleted)
+        observationScope.cancel()
+        runCurrent()
+        assertTrue(cancelled.get())
+    }
+
+    @Test
+    fun cancellingObservationScopeCancelsSelectionRefreshIoInsideScan() = runTest {
+        val selectionQueued = CompletableDeferred<Unit>()
+        val selectionDispatcher = GateableDispatcher(StandardTestDispatcher(testScheduler)).apply {
+            onPausedDispatch = { context ->
+                selectionQueued.complete(Unit)
+                context.job
+            }
+        }
+        val fixture = RuntimeFixture(
+            folder.newFolder(),
+            this,
+            saved = "visitor",
+            runtimeIoDispatcher = selectionDispatcher
+        )
+        selectionDispatcher.paused = true
+        val observationScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val store = ManageSpaceStore(
+            fixture.coordinator,
+            fixture.imports,
+            backgroundScope,
+            ImportPickerPort {},
+            ClearAllDataPort { error("Unexpected reset") },
+            observationScope = observationScope
+        )
+        runCurrent()
+        assertTrue(selectionQueued.isCompleted)
+        assertTrue(store.state.value.isLoading)
+
+        observationScope.cancel()
+        runCurrent()
+        assertTrue(selectionDispatcher.dispatchedJobs.single().isCancelled)
+        selectionDispatcher.paused = false
+        selectionDispatcher.flush()
+        runCurrent()
+    }
+
+    private class GateableDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
+        var paused = false
+        var onPausedDispatch: ((CoroutineContext) -> kotlinx.coroutines.Job)? = null
+        val dispatchedJobs = mutableListOf<kotlinx.coroutines.Job>()
+        private val pending = mutableListOf<Pair<CoroutineContext, Runnable>>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (paused) {
+                onPausedDispatch?.invoke(context)?.let { dispatchedJobs += it }
+                pending += context to block
+            } else {
+                delegate.dispatch(context, block)
+            }
+        }
+
+        fun flush() {
+            val copy = pending.toList()
+            pending.clear()
+            copy.forEach { (ctx, runnable) -> delegate.dispatch(ctx, runnable) }
+        }
+
+        fun flushLast() {
+            val (ctx, runnable) = pending.removeAt(pending.lastIndex)
+            delegate.dispatch(ctx, runnable)
+        }
+    }
+
     private class RuntimeFixture(
         files: File,
         scope: TestScope,
         saved: String,
-        beforeImport: suspend () -> Unit = {}
+        ensureBundled: suspend () -> Unit = {},
+        beforeImport: suspend () -> Unit = {},
+        runtimeIoDispatcher: CoroutineDispatcher? = null
     ) {
-        val disk = StorageFixture(files, scope)
+        val disk = StorageFixture(files, scope, ensureBundled = ensureBundled)
         val native = TestNativePort()
         val runtime: GhostRuntime
         val imports: ImportCoordinator
-        private val coordinator: GhostSpaceCoordinator
+        val coordinator: GhostSpaceCoordinator
 
         init {
             disk.install("nanidroid")
@@ -462,7 +707,7 @@ class ManageSpaceReflexTest {
                 installedGhosts = disk.repository,
                 lastGhostStore = disk.last,
                 nativeHost = native,
-                ioDispatcher = disk.dispatcher,
+                ioDispatcher = runtimeIoDispatcher ?: disk.dispatcher,
                 elapsedRealtime = { scope.testScheduler.currentTime }
             )
             val importer = GhostImporter(
@@ -475,8 +720,11 @@ class ManageSpaceReflexTest {
         fun store(
             scope: TestScope,
             clearAllData: ClearAllDataPort = ClearAllDataPort { throw AssertionError("Unexpected reset") },
+            ownsAttempt: (String) -> Boolean = { true },
             picker: ImportPickerPort = ImportPickerPort {}
-        ) = ManageSpaceStore(coordinator, imports, scope.backgroundScope, picker, clearAllData).let { store ->
+        ) = ManageSpaceStore(
+            coordinator, imports, scope.backgroundScope, picker, clearAllData, ownsAttempt = ownsAttempt
+        ).let { store ->
             store to ReflexTestDriver(scope, store.state, store::introspection)
         }
 

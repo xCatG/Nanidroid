@@ -7,8 +7,12 @@ import com.cattailsw.nanidroid.install.GhostImporter
 import com.cattailsw.nanidroid.install.ImportOutcome
 import java.io.File
 import java.nio.file.Files
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -170,9 +174,86 @@ class GhostStorageManagerTest {
         assertEquals(RemovalOutcome.Removed, fixture.storage.remove("corrupt", row.incarnation) {})
         assertTrue(outside.resolve("keep").isFile)
     }
+
+    @Test
+    fun sweepReconciledRemovalsNeverTouchesConcurrentLiveRemovalTransaction() = runTest {
+        val enteredBeforeMove = CompletableDeferred<Unit>()
+        val releaseMove = CompletableDeferred<Unit>()
+        val fixture = StorageFixture(
+            folder.newFolder(),
+            this,
+            beforeMove = {
+                enteredBeforeMove.complete(Unit)
+                releaseMove.await()
+            }
+        )
+        val staging = fixture.files.resolve("delete-staging")
+        val interrupted = staging.resolve("tx-interrupted").apply { mkdirs() }
+        interrupted.resolve("meta.txt").writeText("1\nold")
+        interrupted.resolve("payload").mkdir()
+        interrupted.resolve("payload/save.dat").writeText("old save")
+        val liveDir = fixture.install("live")
+        val liveRow = fixture.storage.scan().ghosts.single()
+
+        val toSweep = fixture.storage.reconcileInterruptedRemovals()
+        assertEquals(listOf(interrupted.toPath()), toSweep)
+        assertTrue(interrupted.resolve("reconciled").isFile)
+        assertTrue(interrupted.resolve("payload/save.dat").isFile)
+
+        // Start a real remove() and pause after meta.txt is written, before moveToStaging runs.
+        val liveRemoval = async { fixture.storage.remove("live", liveRow.incarnation) {} }
+        runCurrent()
+        assertTrue(enteredBeforeMove.isCompleted)
+        assertFalse(liveRemoval.isCompleted)
+        val liveTx = staging.listFiles()!!.single { it != interrupted }
+        assertTrue(liveTx.resolve("meta.txt").isFile)
+        assertFalse(liveTx.resolve("payload").exists())
+
+        fixture.storage.sweepReconciledRemovals(toSweep)
+        assertFalse(interrupted.exists())
+        assertTrue(liveTx.resolve("meta.txt").isFile)
+
+        releaseMove.complete(Unit)
+        assertEquals(RemovalOutcome.Removed, liveRemoval.await())
+        assertFalse(liveDir.exists())
+        assertTrue(staging.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun removeWithCleanupScopeReturnsRemovedBeforeBackgroundPayloadSweep() = runTest {
+        val queued = mutableListOf<Runnable>()
+        val deferredDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                queued += block
+            }
+        }
+        val cleanupScope = CoroutineScope(SupervisorJob() + deferredDispatcher)
+        val fixture = StorageFixture(folder.newFolder(), this, cleanupScope = cleanupScope)
+        val victim = fixture.install("victim")
+        victim.resolve("saved.dat").writeText("data")
+        val row = fixture.storage.scan().ghosts.single()
+
+        assertEquals(RemovalOutcome.Removed, fixture.storage.remove("victim", row.incarnation) {})
+        assertFalse(victim.exists())
+        val staging = fixture.files.resolve("delete-staging")
+        val tx = staging.listFiles()!!.single()
+        assertTrue(tx.resolve("reconciled").isFile)
+        assertTrue(tx.resolve("payload/saved.dat").isFile)
+        assertEquals(1, queued.size)
+
+        queued.single().run()
+        assertTrue(staging.listFiles().orEmpty().isEmpty())
+    }
 }
 
-internal class StorageFixture(val files: File, scope: TestScope, beforeEviction: () -> Unit = {}) {
+internal class StorageFixture(
+    val files: File,
+    scope: TestScope,
+    ensureBundled: suspend () -> Unit = {},
+    cleanupScope: CoroutineScope? = null,
+    beforeMove: suspend () -> Unit = {},
+    beforeEviction: () -> Unit = {}
+) {
     val root = files.resolve("ghost").apply { mkdir() }
     val repository = InstalledGhostRepository(root)
     val namespace = GhostStorageNamespace()
@@ -180,10 +261,14 @@ internal class StorageFixture(val files: File, scope: TestScope, beforeEviction:
     val boot = MemoryBoot()
     val last = MemoryLast()
     val dispatcher = StandardTestDispatcher(scope.testScheduler)
-    val storage = GhostStorageManager(files, repository, {}, last, boot, {
-        beforeEviction()
-        evicted.add(it)
-    }, namespace, dispatcher)
+    val storage = GhostStorageManager(
+        files, repository, ensureBundled, last, boot,
+        {
+            beforeEviction()
+            evicted.add(it)
+        },
+        namespace, dispatcher, cleanupScope = cleanupScope, beforeMove = beforeMove
+    )
 
     fun install(id: String, native: Boolean = false): File {
         val directory = root.resolve(id)

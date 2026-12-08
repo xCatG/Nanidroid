@@ -20,7 +20,7 @@ class BundledGhostRepository(
     private val expectedSha256: String = BUNDLED_SHA256
 ) {
     fun ensureInstalled(): File = synchronized(INSTALL_LOCK) {
-        val live = File(ghostRoot, "nanidroid")
+        val live = File(ghostRoot, GhostLayout.BUNDLED_GHOST_ID)
         if (Files.exists(live.toPath(), NOFOLLOW_LINKS)) {
             try {
                 refreshDictionaries(live)
@@ -75,7 +75,7 @@ class BundledGhostRepository(
 
     fun load(root: File, locale: Locale): BundledGhost {
         val install = DescriptorReader.read(File(root, "install.txt").readBytes())
-        require(install["type"] == "ghost" && install["directory"] == "nanidroid")
+        require(install["type"] == "ghost" && install["directory"] == GhostLayout.BUNDLED_GHOST_ID)
         val descriptor = DescriptorReader.read(File(root, "ghost/master/descript.txt").readBytes())
         val selected = BuiltInDictionaryLocale.bundledFolder(locale)
         val requestedContent = File(root, "ghost/master/$selected/content.txt")
@@ -101,7 +101,7 @@ class BundledGhostRepository(
 
     private fun validate(root: File) {
         val install = DescriptorReader.read(File(root, "install.txt").readBytes())
-        require(install["type"] == "ghost" && install["directory"] == "nanidroid") {
+        require(install["type"] == "ghost" && install["directory"] == GhostLayout.BUNDLED_GHOST_ID) {
             "Bundled install descriptor mismatch"
         }
         require(File(root, "ghost/master/descript.txt").isFile)
@@ -164,8 +164,8 @@ class BundledGhostRepository(
         if (!install.exists() || !descriptor.exists()) return false
         val manifest = DescriptorReader.read(boundedBytes(install))
         val fields = DescriptorReader.read(boundedBytes(descriptor))
-        return manifest["type"] == "ghost" && manifest["directory"] == "nanidroid" &&
-            fields["id"] == "nanidroid" && fields["shiori"] == "Nanidroid"
+        return manifest["type"] == "ghost" && manifest["directory"] == GhostLayout.BUNDLED_GHOST_ID &&
+            fields["id"] == GhostLayout.BUNDLED_GHOST_ID && fields["shiori"] == "Nanidroid"
     }
 
     private fun hashFile(file: File): String = file.inputStream().use { input ->

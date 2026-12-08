@@ -4,6 +4,7 @@ import com.cattailsw.nanidroid.runtime.GhostRuntime
 import com.cattailsw.nanidroid.runtime.ImportPromptResult
 import com.cattailsw.nanidroid.runtime.InstallEventSink
 import com.cattailsw.nanidroid.runtime.StageState
+import com.cattailsw.nanidroid.util.bestEffort
 import java.io.InputStream
 import java.util.UUID
 import java.util.logging.Logger
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -25,8 +27,12 @@ class ImportCoordinator(
 ) {
     private val mutableState = MutableStateFlow<ImportState>(ImportState.Idle)
     val state: StateFlow<ImportState> = mutableState
+    private val mutableInstallationVersion = MutableStateFlow(0L)
+    val installationVersion: StateFlow<Long> = mutableInstallationVersion
     private var running: Job? = null
     private var pickingSink: InstallEventSink? = null
+    private var discardAttemptId: String? = null
+    private val logger = Logger.getLogger(javaClass.name)
 
     /** A stage offer whose result the user closed before the prompt was shown. */
     @Volatile private var acknowledgedPrompt: ImportState.Completed? = null
@@ -117,36 +123,54 @@ class ImportCoordinator(
                 ImportOutcome.Cancelled
             }
             withContext(NonCancellable) {
-                if (origin == ImportOrigin.STAGE) runtime.setImportRunning(false)
-                if (mutableState.value != ImportState.Running(attemptId, origin)) return@withContext
-                when (outcome) {
-                    is ImportOutcome.Installed -> sink?.emit("OnInstallComplete", references(outcome.directoryId))
-                    is ImportOutcome.Refused -> sink?.emit("OnInstallRefuse")
-                    is ImportOutcome.Failed -> sink?.emit("OnInstallFailure")
-                    ImportOutcome.Cancelled -> if (beginSent) sink?.emit("OnInstallFailure")
-                }
-                val completed = ImportState.Completed(
-                    attemptId, outcome,
-                    pendingDirectoryId = (outcome as? ImportOutcome.Installed)?.directoryId,
-                    pendingPrompt = origin == ImportOrigin.STAGE && outcome is ImportOutcome.Installed,
-                    origin = origin
-                )
-                mutableState.value = completed
-                // Checked after publishing Completed so a concurrent Finished cannot leave it behind.
-                if (origin == ImportOrigin.STAGE && runtime.state.value == StageState.Finished) {
-                    mutableState.compareAndSet(completed, ImportState.Idle)
-                    return@withContext
-                }
-                val stage = runtime.state.value
-                if (outcome is ImportOutcome.Installed &&
-                    (origin == ImportOrigin.STAGE || stage == StageState.Loading || stage is StageState.Ready)
-                ) {
-                    try {
-                        runtime.refreshInstalledChoices()
-                    } catch (error: Exception) {
-                        Logger.getLogger(javaClass.name).warning("Unable to refresh installed ghosts: ${error.message}")
+                var discarded = false
+                try {
+                    if (origin == ImportOrigin.STAGE) runtime.setImportRunning(false)
+                    if (outcome is ImportOutcome.Installed) {
+                        mutableInstallationVersion.update { it + 1 }
                     }
-                    if (completed.pendingPrompt) offerPrompt(completed)
+                    discarded = discardAttemptId == attemptId
+                    if (mutableState.value != ImportState.Running(attemptId, origin)) return@withContext
+                    when (outcome) {
+                        is ImportOutcome.Installed -> sink?.emit("OnInstallComplete", references(outcome.directoryId))
+                        is ImportOutcome.Refused -> sink?.emit("OnInstallRefuse")
+                        is ImportOutcome.Failed -> sink?.emit("OnInstallFailure")
+                        ImportOutcome.Cancelled -> if (beginSent) sink?.emit("OnInstallFailure")
+                    }
+                    val stage = runtime.state.value
+                    val shouldRefreshStage = outcome is ImportOutcome.Installed &&
+                        (origin == ImportOrigin.STAGE || stage == StageState.Loading || stage is StageState.Ready)
+                    if (discarded) {
+                        if (shouldRefreshStage) {
+                            bestEffort(logger, "Unable to refresh installed ghosts") {
+                                runtime.refreshInstalledChoices()
+                            }
+                        }
+                        return@withContext
+                    }
+                    val completed = ImportState.Completed(
+                        attemptId, outcome,
+                        pendingDirectoryId = (outcome as? ImportOutcome.Installed)?.directoryId,
+                        pendingPrompt = origin == ImportOrigin.STAGE && outcome is ImportOutcome.Installed,
+                        origin = origin
+                    )
+                    mutableState.value = completed
+                    // Checked after publishing Completed so a concurrent Finished cannot leave it behind.
+                    if (origin == ImportOrigin.STAGE && runtime.state.value == StageState.Finished) {
+                        mutableState.compareAndSet(completed, ImportState.Idle)
+                        return@withContext
+                    }
+                    if (shouldRefreshStage) {
+                        bestEffort(logger, "Unable to refresh installed ghosts") {
+                            runtime.refreshInstalledChoices()
+                        }
+                        if (completed.pendingPrompt) offerPrompt(completed)
+                    }
+                } finally {
+                    if (discarded || discardAttemptId == attemptId) {
+                        mutableState.compareAndSet(ImportState.Running(attemptId, origin), ImportState.Idle)
+                    }
+                    if (discardAttemptId == attemptId) discardAttemptId = null
                 }
             }
         }
@@ -157,6 +181,23 @@ class ImportCoordinator(
 
     fun cancelBeforePublication(attemptId: String, origin: ImportOrigin) {
         if (mutableState.value == ImportState.Running(attemptId, origin)) running?.cancel()
+    }
+
+    fun discardOwnedAttempt(attemptId: String, origin: ImportOrigin) {
+        when (val current = mutableState.value) {
+            is ImportState.Picking -> if (current.attemptId == attemptId && current.origin == origin) {
+                pickingSink = null
+                mutableState.value = ImportState.Idle
+            }
+            is ImportState.Completed -> if (current.attemptId == attemptId && current.origin == origin) {
+                acknowledge(attemptId, origin)
+            }
+            is ImportState.Running -> if (current.attemptId == attemptId && current.origin == origin) {
+                discardAttemptId = attemptId
+                running?.cancel()
+            }
+            ImportState.Idle -> Unit
+        }
     }
 
     internal fun cancelBeforePublication() {

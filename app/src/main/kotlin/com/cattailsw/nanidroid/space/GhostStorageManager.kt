@@ -2,9 +2,12 @@ package com.cattailsw.nanidroid.space
 
 import com.cattailsw.nanidroid.data.BootStateStore
 import com.cattailsw.nanidroid.data.LastGhostStore
+import com.cattailsw.nanidroid.ghost.GhostLayout
 import com.cattailsw.nanidroid.ghost.InstalledGhostRepository
+import com.cattailsw.nanidroid.install.LinkPolicy
 import com.cattailsw.nanidroid.install.PrivateFiles
 import com.cattailsw.nanidroid.runtime.BUNDLED_GHOST_ID
+import com.cattailsw.nanidroid.util.bestEffort
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -27,8 +30,14 @@ import java.util.logging.Level
 import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -74,26 +83,36 @@ class GhostStorageManager(
     private val evictDirectory: (File) -> Unit,
     private val namespace: GhostStorageNamespace,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val awaitRecovery: suspend () -> Unit = {}
+    private val awaitRecovery: suspend () -> Unit = {},
+    private val cleanupScope: CoroutineScope? = null,
+    internal val beforeMove: suspend () -> Unit = {}
 ) {
     private val files = PrivateFiles(filesDir)
-    private val root = files.path.resolve("ghost")
+    private val root = files.ghostRoot
     private val staging = files.path.resolve("delete-staging")
     private val logger = Logger.getLogger(GhostStorageManager::class.java.name)
 
     suspend fun scan(): GhostStorageSnapshot = withContext(ioDispatcher) {
+        val job = currentCoroutineContext().job
+        job.ensureActive()
         awaitRecovery()
+        job.ensureActive()
         files.validateRoot()
         files.existingDirectory(root)
-        bestEffort("Unable to ensure bundled ghost") { ensureBundled() }
+        bestEffort(logger, "Unable to ensure bundled ghost") { ensureBundled() }
+        job.ensureActive()
         if (!files.existingDirectory(root)) return@withContext GhostStorageSnapshot(emptyList())
         Files.newDirectoryStream(root).use { children ->
-            val ghosts = children.mapNotNull(::scanGhost).sortedBy { it.directoryId }
+            val ghosts = children.mapNotNull { child ->
+                job.ensureActive()
+                scanGhost(child, job)
+            }.sortedBy { it.directoryId }
             GhostStorageSnapshot(Collections.unmodifiableList(ghosts))
         }
     }
 
-    private fun scanGhost(path: Path): InstalledGhostSpace? {
+    private fun scanGhost(path: Path, job: Job): InstalledGhostSpace? {
+        job.ensureActive()
         val id = path.fileName.toString()
         if (id.startsWith('.')) return null
         val attributes = try {
@@ -106,10 +125,18 @@ class GhostStorageManager(
         }
         if (!PrivateFiles.isDirectory(attributes)) return null
         val incarnation = namespace.incarnation(id, attributes)
-        val descriptor = runCatching { installedGhosts.validate(id) }.getOrNull()
-        val bundled = id.equals(BUNDLED_GHOST_ID, ignoreCase = true)
+        val descriptor = try {
+            installedGhosts.validate(id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        job.ensureActive()
+        val bundled = GhostLayout.isReservedBundledId(id)
         if (bundled && descriptor == null) return null
-        val measurement = measure(path)
+        val measurement = measure(path, job)
+        job.ensureActive()
         // Drop a row if the same name changed installations while it was being scanned.
         if (currentIncarnation(path) != incarnation) return null
         return InstalledGhostSpace(
@@ -127,17 +154,20 @@ class GhostStorageManager(
 
     private data class Measurement(var bytes: Long = 0, var partial: Boolean = false)
 
-    private fun measure(path: Path): Measurement {
+    private fun measure(path: Path, job: Job): Measurement {
         val result = Measurement()
         try {
             Files.walkFileTree(
                 path,
                 object : SimpleFileVisitor<Path>() {
-                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes) =
-                        if (PrivateFiles.isDirectory(attrs)) FileVisitResult.CONTINUE
+                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        job.ensureActive()
+                        return if (PrivateFiles.isDirectory(attrs)) FileVisitResult.CONTINUE
                         else FileVisitResult.SKIP_SUBTREE
+                    }
 
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        job.ensureActive()
                         if (attrs.isRegularFile && !attrs.isSymbolicLink && !attrs.isOther) {
                             result.bytes += attrs.size()
                         }
@@ -145,11 +175,13 @@ class GhostStorageManager(
                     }
 
                     override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                        job.ensureActive()
                         if (exc !is NoSuchFileException) result.partial = true
                         return FileVisitResult.CONTINUE
                     }
 
                     override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                        job.ensureActive()
                         if (exc != null && exc !is NoSuchFileException) result.partial = true
                         return FileVisitResult.CONTINUE
                     }
@@ -190,36 +222,46 @@ class GhostStorageManager(
                     meta.write("$expected\n$id".toByteArray(Charsets.UTF_8))
                     meta.fd.sync()
                 }
+                beforeMove()
                 moveToStaging(path, tx.resolve("payload"))
             } catch (error: Exception) {
                 if (!Files.exists(tx.resolve("payload"), NOFOLLOW_LINKS)) {
-                    bestEffort("Unable to discard uncommitted ghost removal") { deleteTree(tx) }
+                    bestEffort(logger, "Unable to discard uncommitted ghost removal") {
+                        files.deleteTree(tx, LinkPolicy.UNLINK, logger)
+                    }
                     throw error
                 }
                 logger.log(Level.WARNING, "Ghost move reported an error after publication", error)
             }
             namespace.invalidate(id)
             namespace.setPendingReconciliation(id, true)
-            bestEffort("Unable to invalidate the removed ghost") { onCommitted() }
+            bestEffort(logger, "Unable to invalidate the removed ghost") { onCommitted() }
             reconcile(tx, id, path)
             tx
         }
         // Keep the journal until preferences are reconciled. Ordinary cleanup is off the publication lock.
-        bestEffort("Unable to clean committed ghost removal") { cleanReconciled(transaction) }
+        if (cleanupScope != null) {
+            cleanupScope.launch {
+                bestEffort(logger, "Unable to clean committed ghost removal") { cleanReconciled(transaction) }
+            }
+        } else {
+            bestEffort(logger, "Unable to clean committed ghost removal") { cleanReconciled(transaction) }
+        }
         RemovalOutcome.Removed
     }
 
-    suspend fun recoverInterruptedRemovals() = withContext(ioDispatcher) {
+    suspend fun reconcileInterruptedRemovals(): List<Path> = withContext(ioDispatcher) {
         files.validateRoot()
-        if (!files.existingDirectory(staging)) return@withContext
+        if (!files.existingDirectory(staging)) return@withContext emptyList()
+        val toSweep = mutableListOf<Path>()
         Files.newDirectoryStream(staging, "tx-*").use { transactions ->
             transactions.forEach { tx ->
-                bestEffort("Unable to recover ghost removal") {
+                bestEffort(logger, "Unable to recover ghost removal") {
                     if (!files.existingDirectory(tx)) return@bestEffort
                     if (Files.exists(tx.resolve("reconciled"), NOFOLLOW_LINKS)) {
-                        cleanReconciled(tx)
+                        toSweep.add(tx)
                     } else if (!Files.exists(tx.resolve("payload"), NOFOLLOW_LINKS)) {
-                        deleteTree(tx)
+                        files.deleteTree(tx, LinkPolicy.UNLINK, logger)
                     } else {
                         val meta = tx.resolve("meta.txt")
                         require(PrivateFiles.attributes(meta).isRegularFile) { "Invalid removal journal" }
@@ -231,15 +273,28 @@ class GhostStorageManager(
                             namespace.setPendingReconciliation(id, true)
                             reconcile(tx, id, path)
                         }
-                        cleanReconciled(tx)
+                        if (Files.exists(tx.resolve("reconciled"), NOFOLLOW_LINKS)) {
+                            toSweep.add(tx)
+                        }
                     }
                 }
             }
         }
+        toSweep
+    }
+
+    suspend fun sweepReconciledRemovals(transactions: List<Path>) = withContext(ioDispatcher) {
+        transactions.forEach { tx ->
+            bestEffort(logger, "Unable to sweep reconciled ghost removal") { cleanReconciled(tx) }
+        }
+    }
+
+    suspend fun recoverInterruptedRemovals() {
+        sweepReconciledRemovals(reconcileInterruptedRemovals())
     }
 
     private suspend fun reconcile(tx: Path, id: String, path: Path) {
-        bestEffort("Unable to reconcile removed ghost") {
+        bestEffort(logger, "Unable to reconcile removed ghost") {
             synchronized(lastGhostStore) {
                 if (lastGhostStore.read() == id) lastGhostStore.write(BUNDLED_GHOST_ID)
             }
@@ -252,7 +307,7 @@ class GhostStorageManager(
 
     private fun cleanReconciled(tx: Path) {
         if (!Files.exists(tx.resolve("reconciled"), NOFOLLOW_LINKS)) return
-        deleteTree(tx.resolve("payload"))
+        files.deleteTree(tx.resolve("payload"), LinkPolicy.UNLINK, logger)
         Files.deleteIfExists(tx.resolve("meta.txt"))
         Files.deleteIfExists(tx.resolve("reconciled"))
         Files.deleteIfExists(tx)
@@ -268,57 +323,8 @@ class GhostStorageManager(
     }
 
     private fun removalPath(id: String): Path? {
-        if (id.isEmpty() || id.startsWith('.') || id.equals(BUNDLED_GHOST_ID, ignoreCase = true)) return null
+        if (id.isEmpty() || id.startsWith('.') || GhostLayout.isReservedBundledId(id)) return null
         val path = root.resolve(id)
         return path.takeIf { it.parent == root && it.fileName.toString() == id }
-    }
-
-    private fun deleteTree(path: Path) {
-        if (!Files.exists(path, NOFOLLOW_LINKS)) return
-        var failed = false
-        fun unlink(entry: Path) {
-            try {
-                Files.deleteIfExists(entry)
-            } catch (error: IOException) {
-                failed = true
-                logger.log(Level.WARNING, "Unable to unlink staged entry", error)
-            }
-        }
-        Files.walkFileTree(
-            path,
-            object : SimpleFileVisitor<Path>() {
-                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (PrivateFiles.isDirectory(attrs)) return FileVisitResult.CONTINUE
-                    unlink(dir)
-                    return FileVisitResult.SKIP_SUBTREE
-                }
-
-                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    unlink(file)
-                    return FileVisitResult.CONTINUE
-                }
-
-                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
-                    unlink(file)
-                    return FileVisitResult.CONTINUE
-                }
-
-                override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
-                    unlink(dir)
-                    return FileVisitResult.CONTINUE
-                }
-            }
-        )
-        if (failed) throw IOException("Staged payload could not be removed in full")
-    }
-
-    private suspend fun bestEffort(message: String, action: suspend () -> Unit) {
-        try {
-            action()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            logger.log(Level.WARNING, message, error)
-        }
     }
 }
