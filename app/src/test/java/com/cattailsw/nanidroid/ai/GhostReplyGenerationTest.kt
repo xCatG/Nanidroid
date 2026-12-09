@@ -25,6 +25,7 @@ class GhostReplyGenerationTest {
         assertFalse(result.retried)
         assertEquals(2, result.voiceExampleLimitUsed)
         assertEquals("  Good to see you!  ", result.rawReply)
+        assertNull(result.firstRawReply)
         assertNull(result.turn.reaction)
     }
 
@@ -50,6 +51,7 @@ class GhostReplyGenerationTest {
             assertTrue(prompts.first().userMessage.contains("Stock greeting."))
             assertFalse(result.prompt.userMessage.contains("Stock greeting."))
             assertEquals(prompts.last(), result.prompt)
+            assertEquals(copy, result.firstRawReply)
             assertEquals("A: Welcome back.", result.rawReply)
             assertEquals("Welcome back.", result.turn.reply)
             assertEquals(0, result.voiceExampleLimitUsed)
@@ -59,12 +61,16 @@ class GhostReplyGenerationTest {
 
     @Test
     fun failsAfterBlankAndCopiedAttempts() {
-        val failure = assertThrows(IllegalStateException::class.java) {
+        val failure = assertThrows(UnoriginalGhostReplyException::class.java) {
             runTest {
                 val replies = listOf("  ", "Stock greeting.").iterator()
                 persona.generateReply("Hello!", "Hana") { _, _ -> replies.next() }
             }
         }
+        assertEquals("  ", failure.firstRawReply)
+        assertEquals("Stock greeting.", failure.lastRawReply)
+        assertFalse(failure.prompt.userMessage.contains("Stock greeting."))
+        assertTrue(failure.retried)
         assertEquals("Nano could not produce an original reply for the selected character.", failure.message)
     }
 }

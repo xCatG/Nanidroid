@@ -9,8 +9,16 @@ internal data class GhostReplyGeneration(
     val prompt: GhostReplyPrompt,
     val rawReply: String,
     val retried: Boolean,
-    val voiceExampleLimitUsed: Int
+    val voiceExampleLimitUsed: Int,
+    val firstRawReply: String?
 )
+
+internal class UnoriginalGhostReplyException(
+    val firstRawReply: String,
+    val lastRawReply: String,
+    val prompt: GhostReplyPrompt,
+    val retried: Boolean
+) : IllegalStateException("Nano could not produce an original reply for the selected character.")
 
 internal suspend fun GhostPersonaProfile.generateReply(
     user: String,
@@ -22,23 +30,27 @@ internal suspend fun GhostPersonaProfile.generateReply(
     voiceExampleLimit: Int = DEFAULT_GHOST_VOICE_EXAMPLES,
     generate: suspend (GhostReplyPrompt, Int) -> String
 ): GhostReplyGeneration {
-    suspend fun attempt(examples: Int, retried: Boolean): GhostReplyGeneration {
+    suspend fun attempt(examples: Int, firstRawReply: String? = null): GhostReplyGeneration {
         val prompt = buildReplyPrompt(
             context, user, speaker, history, voiceExampleLimit = examples, allowReaction = companion != null
         )
         val raw = generate(prompt, maxOutputTokens)
         val trimmed = raw.trim()
         val (answer, reaction) = if (companion == null) trimmed to null else parseDuoReply(trimmed, speaker, companion)
-        return GhostReplyGeneration(GhostReplyTurn(user, speaker, answer, reaction), prompt, raw, retried, examples)
+        return GhostReplyGeneration(
+            GhostReplyTurn(user, speaker, answer, reaction), prompt, raw, firstRawReply != null, examples, firstRawReply
+        )
     }
 
     fun copied(line: String) = samples.any { sample -> sample.beats.any { it.text.trim() == line } }
     fun valid(turn: GhostReplyTurn) = turn.reply.isNotBlank() && !copied(turn.reply) &&
         turn.reaction?.let { !copied(it.text) } != false
 
-    val first = attempt(voiceExampleLimit, retried = false)
+    val first = attempt(voiceExampleLimit)
     if (valid(first.turn)) return first
-    val retry = attempt(0, retried = true)
-    check(valid(retry.turn)) { "Nano could not produce an original reply for the selected character." }
+    val retry = attempt(0, firstRawReply = first.rawReply)
+    if (!valid(retry.turn)) {
+        throw UnoriginalGhostReplyException(first.rawReply, retry.rawReply, retry.prompt, retry.retried)
+    }
     return retry
 }

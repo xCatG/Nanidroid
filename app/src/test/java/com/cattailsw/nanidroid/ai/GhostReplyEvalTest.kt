@@ -7,6 +7,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -47,6 +48,7 @@ class GhostReplyEvalTest {
         assertEquals(3, requests.size)
         assertEquals(listOf(96, 96, 80), requests.map { it["max_tokens"].asInt })
         assertTrue(requests.all { it["temperature"].asInt == 0 && !it["enable_thinking"].asBoolean })
+        assertTrue(requests.all { it["request_style"].asString == "in_app" })
         assertTrue(requests.none { it.has("persona_prefix") })
         assertEquals(2, rows.size)
         val archive = rows[0]
@@ -54,6 +56,7 @@ class GhostReplyEvalTest {
         assertEquals("Test Ghost", archive["ghost"].asString)
         assertEquals("Hana", archive["speaker"].asString)
         assertEquals("Ren", archive["companion"].asString)
+        assertEquals("A: Stock greeting.", archive["firstRawResponse"].asString)
         assertEquals("Welcome back.", archive["answer"].asString)
         assertEquals("A: Welcome back.\nB: What a surprise.", archive["rawResponse"].asString)
         val reaction = archive.getAsJsonObject("reaction")
@@ -79,6 +82,7 @@ class GhostReplyEvalTest {
         assertEquals("Back already?", directory["answer"].asString)
         assertEquals("Hana", directory.getAsJsonObject("reaction")["speaker"].asString)
         assertFalse(directory["retried"].asBoolean)
+        assertFalse(directory.has("firstRawResponse"))
     }
 
     @Test
@@ -88,7 +92,7 @@ class GhostReplyEvalTest {
         val rows = evaluate(
             """
             {"ghostDir":"unpacked","allowDuo":false,"companion":"Ren","user":"Hello!"}
-            {"ghostDir":"solo","allowDuo":true,"companion":"Ren","user":"Hello!"}
+            {"ghostDir":"solo","allowDuo":true,"user":"Hello!"}
             """.trimIndent()
         ) { bridgeReply("Welcome back.", 10) }
         assertEquals(2, rows.size)
@@ -98,6 +102,95 @@ class GhostReplyEvalTest {
             assertFalse(row.has("reaction"))
             assertEquals("Welcome back.", row["answer"].asString)
         }
+    }
+
+    @Test
+    fun recordsQualityFailureAndContinuesToNextRow() {
+        writeGhost(tempFolder.newFolder("unpacked"), dialogue)
+        val replies = listOf("A: Stock greeting.", "A: Stock greeting.", "A: Welcome back.").iterator()
+        val rows = evaluate(
+            """
+            {"ghostDir":"unpacked","sha256":"quality-case","user":"Hello!"}
+            {"ghostDir":"unpacked","user":"Hello again!"}
+            """.trimIndent()
+        ) { bridgeReply(replies.next(), 12) }
+
+        assertEquals(2, rows.size)
+        val failed = rows.first()
+        assertEquals("quality-case", failed["sha256"].asString)
+        assertTrue(failed["retried"].asBoolean)
+        assertEquals("A: Stock greeting.", failed["firstRawResponse"].asString)
+        assertEquals("A: Stock greeting.", failed["rawResponse"].asString)
+        assertTrue(failed["error"].asString.contains("original reply"))
+        assertFalse(failed.has("answer"))
+        assertEquals(0, failed["voiceExampleLimit"].asInt)
+        assertFalse(failed["prompt"].asString.contains("Stock greeting."))
+        assertTrue(failed["system"].asString.contains("brief exchange"))
+        assertEquals("Hana", failed["speaker"].asString)
+        assertEquals("Ren", failed["companion"].asString)
+        assertEquals(12, failed["bridge_elapsed_ms"].asInt)
+        assertTrue(failed["elapsed_ms"].asLong >= 0)
+        assertEquals("Welcome back.", rows.last()["answer"].asString)
+    }
+
+    @Test
+    fun rejectsUnknownSpeaker() {
+        writeGhost(tempFolder.newFolder("unpacked"), dialogue)
+        val failure = assertThrows(IllegalStateException::class.java) {
+            evaluate("""{"ghostDir":"unpacked","speaker":"Unknown","user":"Hello!"}""") {
+                error("Unexpected transport call")
+            }
+        }
+        assertEquals("Evaluation failed on input line 1", failure.message)
+        assertTrue(failure.cause?.message.orEmpty().contains("Unknown speaker"))
+    }
+
+    @Test
+    fun rejectsInvalidCompanionEvenWhenDuoIsDisabled() {
+        writeGhost(tempFolder.newFolder("unpacked"), dialogue)
+        val failure = assertThrows(IllegalStateException::class.java) {
+            evaluate("""{"ghostDir":"unpacked","companion":"Hana","allowDuo":false,"user":"Hello!"}""") {
+                error("Unexpected transport call")
+            }
+        }
+        assertEquals("Evaluation failed on input line 1", failure.message)
+        assertTrue(failure.cause?.message.orEmpty().contains("Invalid companion"))
+    }
+
+    @Test
+    fun splitsCachedPersonaPrefixFromTheUserMessage() {
+        writeGhost(tempFolder.newFolder("unpacked"), dialogue)
+        val rows = evaluate("""{"ghostDir":"unpacked","cachedPrefix":true,"user":"Hello!"}""") { payload ->
+            assertEquals("in_app", payload["request_style"].asString)
+            val prefix = payload["persona_prefix"].asString
+            assertTrue(prefix.contains("Speaking character: Hana"))
+            val userMessage = payload.getAsJsonArray("messages")[1].asJsonObject["content"].asString
+            assertFalse(userMessage.contains(prefix))
+            assertTrue(userMessage.endsWith("Current user: Hello!"))
+            bridgeReply("A: Welcome back.", 10)
+        }
+        assertTrue(rows.single()["prompt"].asString.contains("Speaking character: Hana"))
+    }
+
+    @Test
+    fun malformedBridgeResponseAbortsTheBatch() {
+        writeGhost(tempFolder.newFolder("unpacked"), dialogue)
+        var calls = 0
+        val failure = assertThrows(IllegalStateException::class.java) {
+            evaluate(
+                """
+                {"ghostDir":"unpacked","user":"Hello!"}
+                {"ghostDir":"unpacked","user":"Hello again!"}
+                """.trimIndent()
+            ) {
+                calls++
+                bridgeReply("A: Welcome back.", 10).apply {
+                    getAsJsonArray("choices")[0].asJsonObject.getAsJsonObject("message").remove("content")
+                }
+            }
+        }
+        assertEquals(1, calls)
+        assertEquals("Evaluation failed on input line 1", failure.message)
     }
 
     private fun evaluate(jsonl: String, transport: (JsonObject) -> JsonObject): List<JsonObject> {

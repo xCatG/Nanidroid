@@ -60,18 +60,23 @@ repository root (use `gradlew.bat` on Windows). Each row needs `user` and either
 fixture paths resolve beside the input file. The JVM uses the app's persona
 extractor, reply prompt, and copy-retry logic and calls Gemini Nano on the phone.
 
-`speaker` defaults to the descriptor's Sakura name. A two-character ghost
-defaults to the other character as `companion`. Set `allowDuo` to `false` for solo
-evaluation. Optional fields also include `context`, `sha256` (a fixture ID),
-`history` (turns with `user`, `speaker`, `reply`, and optional `reaction`),
-`voiceExampleLimit` (default 2), and `maxTokens` (default 96). Generation uses
-temperature 0 and disables thinking.
+`speaker` defaults to the descriptor's Sakura name. Use a character name from
+the descriptor. A two-character ghost defaults to the other character as
+`companion`, which is also the only valid explicit companion. Set `allowDuo` to
+`false` for solo evaluation. Optional fields include `context`, `sha256` (a
+fixture ID), `history` (turns with `user`, `speaker`, `reply`, and optional
+`reaction`), `voiceExampleLimit` (default 2), and `maxTokens` (default 96).
+Generation uses temperature 0 and disables thinking. Set `cachedPrefix` to
+`true` to send the persona separately as a cached prefix.
 
 Use a new output filename for each run. Each row records the final system and
 user prompts, `rawResponse`, parsed `answer` and optional `reaction`, retry status,
-the voice-example limit used, and model and latency metadata. `elapsed_ms`
-includes any retry. Bridge timing and model label describe the final request
-when available. Keep private runs outside Git.
+the voice-example limit used, and model and latency metadata. Retried rows also
+include `firstRawResponse`. If both attempts are blank or copied, the row
+contains `error` and the batch proceeds. Invalid inputs, transport errors, and
+malformed bridge responses stop the batch. `elapsed_ms` includes any retry.
+Bridge timing and model label describe the final request when available. Keep
+private runs outside Git.
 
 ### Android build
 

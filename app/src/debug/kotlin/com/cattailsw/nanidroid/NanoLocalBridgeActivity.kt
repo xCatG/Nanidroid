@@ -164,12 +164,19 @@ class NanoLocalBridgeActivity : ComponentActivity() {
             return
         }
 
+        val requestedThinking = json.opt("enable_thinking") as? Boolean
+        if (json.has("enable_thinking") && requestedThinking == null) {
+            writeJson(output, 400, errorJson("enable_thinking must be a boolean"))
+            return
+        }
+        val inAppStyle = json.optString("request_style") == "in_app"
         val systemParts = mutableListOf<String>()
         val conversationParts = mutableListOf<String>()
         for (index in 0 until messages.length()) {
             val message = messages.optJSONObject(index) ?: continue
             val role = message.optString("role")
-            val content = message.optString("content").trim()
+            val text = message.optString("content")
+            val content = if (inAppStyle) text else text.trim()
             if (content.isEmpty()) continue
             if (role == "system") {
                 systemParts += content
@@ -179,7 +186,6 @@ class NanoLocalBridgeActivity : ComponentActivity() {
         }
         val userText = conversationParts.joinToString("\n\n").ifBlank { "Hello." }
         val systemText = systemParts.joinToString("\n\n").ifBlank { null }
-        val requestedThinking = json.opt("enable_thinking") as? Boolean
         val requestedTemp = if (json.has("temperature")) json.optDouble("temperature").toFloat() else null
         val requestedMaxTokens = if (json.has("max_tokens")) json.optInt("max_tokens") else 256
 
@@ -190,7 +196,7 @@ class NanoLocalBridgeActivity : ComponentActivity() {
                 modelReadyAt = SystemClock.elapsedRealtime()
                 modelLabel = (sharedNanoDownloadState().value as? NanoDownloadState.Ready)?.modelLabel
                 val prefix = json.optString("persona_prefix")
-                val request = if (json.has("persona_prefix") && systemText != null) {
+                val request = if ((inAppStyle || json.has("persona_prefix")) && systemText != null) {
                     nanoRequest(systemText, prefix, userText, requestedMaxTokens.coerceIn(16, 1024))
                 } else if (systemText != null) {
                     generateContentRequest(SystemInstruction(systemText), TextPart(userText)) {

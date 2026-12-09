@@ -3,6 +3,7 @@ package com.cattailsw.nanidroid.ai
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
@@ -58,59 +59,89 @@ private suspend fun evaluateReply(
     transport: (JsonObject) -> JsonObject
 ): JsonObject {
     val speaker = item.get("speaker")?.asString ?: profile.sakuraName
-    val companion = if (profile.hasKero && item.get("allowDuo")?.asBoolean != false) {
-        val other = if (speaker == profile.keroName) profile.sakuraName else profile.keroName
-        (item.get("companion")?.asString ?: other).takeIf { it.isNotBlank() && it != speaker }
-    } else {
-        null
+    require(speaker == profile.sakuraName || (profile.hasKero && speaker == profile.keroName)) {
+        "Unknown speaker: $speaker"
     }
+    val other = if (speaker == profile.sakuraName) profile.keroName else profile.sakuraName
+    val availableCompanion = other.takeIf { profile.hasKero && it.isNotBlank() && it != speaker }
+    item.get("companion")?.asString?.let { requested ->
+        require(requested == availableCompanion) { "Invalid companion for $speaker: $requested" }
+    }
+    val companion = availableCompanion.takeIf { item.get("allowDuo")?.asBoolean != false }
     val history = item.getAsJsonArray("history")?.map { entry ->
         val turn = entry.asJsonObject
         val reaction = turn.getAsJsonObject("reaction")?.let { SpokenReaction(it.text("speaker"), it.text("text")) }
         GhostReplyTurn(turn.text("user"), turn.text("speaker"), turn.text("reply"), reaction)
     }.orEmpty()
     val started = TimeSource.Monotonic.markNow()
-    lateinit var response: JsonObject
-    val generation = profile.generateReply(
-        user = item.text("user"),
-        speaker = speaker,
-        companion = companion,
-        history = history,
-        context = item.get("context")?.asString ?: DEFAULT_GHOST_REPLY_CONTEXT,
-        maxOutputTokens = item.get("maxTokens")?.asInt ?: DEFAULT_GHOST_REPLY_TOKENS,
-        voiceExampleLimit = item.get("voiceExampleLimit")?.asInt ?: DEFAULT_GHOST_VOICE_EXAMPLES
-    ) { prompt, tokens ->
-        response = transport(bridgePayload(prompt, tokens, item.get("cachedPrefix")?.asBoolean == true))
-        response.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
-            ?.getAsJsonObject("message")?.get("content")?.asString.orEmpty()
-    }
-    return JsonObject().apply {
+    var response: JsonObject? = null
+    val result = JsonObject().apply {
         item.get("sha256")?.let { add("sha256", it) }
         addProperty("ghost", profile.ghostName)
         addProperty("speaker", speaker)
         companion?.let { addProperty("companion", it) }
         addProperty("allowReaction", companion != null)
-        addProperty("voiceExampleLimit", generation.voiceExampleLimitUsed)
-        addProperty("retried", generation.retried)
-        addProperty("system", generation.prompt.systemInstruction)
-        addProperty("prompt", generation.prompt.userMessage)
-        addProperty("rawResponse", generation.rawReply)
-        addProperty("answer", generation.turn.reply)
-        generation.turn.reaction?.let { add("reaction", gson.toJsonTree(it)) }
-        addProperty("model", response.get("model")?.asString ?: NANO_MODEL_ID)
-        response.get("model_label")?.let { add("model_label", it) }
-        response.get("model_ready_ms")?.let { add("model_ready_ms", it) }
-        (response.get("bridge_elapsed_ms") ?: response.get("elapsed_ms"))?.let { add("bridge_elapsed_ms", it) }
+    }
+    try {
+        val generation = profile.generateReply(
+            user = item.text("user"),
+            speaker = speaker,
+            companion = companion,
+            history = history,
+            context = item.get("context")?.asString ?: DEFAULT_GHOST_REPLY_CONTEXT,
+            maxOutputTokens = item.get("maxTokens")?.asInt ?: DEFAULT_GHOST_REPLY_TOKENS,
+            voiceExampleLimit = item.get("voiceExampleLimit")?.asInt ?: DEFAULT_GHOST_VOICE_EXAMPLES
+        ) { prompt, tokens ->
+            val reply = transport(bridgePayload(prompt, tokens, item.get("cachedPrefix")?.asBoolean == true))
+            response = reply
+            reply.getAsJsonArray("choices")[0].asJsonObject.getAsJsonObject("message").text("content")
+        }
+        result.recordAttempt(
+            generation.prompt, generation.rawReply, generation.firstRawReply,
+            generation.retried, generation.voiceExampleLimitUsed
+        )
+        result.addProperty("answer", generation.turn.reply)
+        generation.turn.reaction?.let { result.add("reaction", gson.toJsonTree(it)) }
+    } catch (failure: UnoriginalGhostReplyException) {
+        result.recordAttempt(failure.prompt, failure.lastRawReply, failure.firstRawReply, failure.retried, 0)
+        result.addProperty("error", failure.message)
+    }
+    val bridgeReply = checkNotNull(response)
+    return result.apply {
+        addProperty("model", bridgeReply.get("model")?.asString ?: NANO_MODEL_ID)
+        bridgeReply.get("model_label")?.let { add("model_label", it) }
+        bridgeReply.get("model_ready_ms")?.let { add("model_ready_ms", it) }
+        (bridgeReply.get("bridge_elapsed_ms") ?: bridgeReply.get("elapsed_ms"))?.let { add("bridge_elapsed_ms", it) }
         addProperty("elapsed_ms", started.elapsedNow().inWholeMilliseconds)
     }
 }
 
-private fun JsonObject.text(key: String): String = requireNotNull(get(key)) { "Missing field: $key" }.asString
+private fun JsonObject.recordAttempt(
+    prompt: GhostReplyPrompt,
+    rawReply: String,
+    firstRawReply: String?,
+    retried: Boolean,
+    voiceExampleLimit: Int
+) {
+    addProperty("system", prompt.systemInstruction)
+    addProperty("prompt", prompt.userMessage)
+    addProperty("rawResponse", rawReply)
+    firstRawReply?.let { addProperty("firstRawResponse", it) }
+    addProperty("retried", retried)
+    addProperty("voiceExampleLimit", voiceExampleLimit)
+}
+
+private fun JsonObject.text(key: String): String {
+    val value = get(key)
+    require(value is JsonPrimitive && value.isString) { "Missing or invalid string field: $key" }
+    return value.asString
+}
 
 private fun bridgePayload(prompt: GhostReplyPrompt, tokens: Int, cachedPrefix: Boolean): JsonObject {
     val user = if (cachedPrefix) prompt.userMessage.removePrefix(prompt.personaPrefix) else prompt.userMessage
     val payload = mutableMapOf(
         "model" to NANO_MODEL_ID,
+        "request_style" to "in_app",
         "temperature" to 0,
         "max_tokens" to tokens,
         "enable_thinking" to false,
