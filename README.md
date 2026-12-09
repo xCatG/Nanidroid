@@ -55,13 +55,23 @@ with one request per line, for example:
 ```
 
 Run `./gradlew :app:evalGhostReplies --args='cases.jsonl replies.jsonl'` from the
-repository root (use `gradlew.bat` on Windows). The JVM reads each NAR, uses the
-app's Kotlin persona extractor and reply builder, and calls Gemini Nano on the
-phone. Relative archive paths resolve beside the input file. Optional fields are
-`speaker` (defaults to the descriptor's Sakura name), `sha256` (a fixture ID),
-and `history` (completed turns with `user`, `speaker`, and `reply` strings).
-Use a new output filename for each run. Output includes the actual prompt,
-sample dialogue, model reply and request latency; keep private runs outside Git.
+repository root (use `gradlew.bat` on Windows). Each row needs `user` and either
+`archive` (a NAR file) or `ghostDir` (an unpacked ghost directory). Relative
+fixture paths resolve beside the input file. The JVM uses the app's persona
+extractor, reply prompt, and copy-retry logic and calls Gemini Nano on the phone.
+
+`speaker` defaults to the descriptor's Sakura name. A two-character ghost
+defaults to the other character as `companion`. Set `allowDuo` to `false` for solo
+evaluation. Optional fields also include `context`, `sha256` (a fixture ID),
+`history` (turns with `user`, `speaker`, `reply`, and optional `reaction`),
+`voiceExampleLimit` (default 2), and `maxTokens` (default 96). Generation uses
+temperature 0 and disables thinking.
+
+Use a new output filename for each run. Each row records the final system and
+user prompts, `rawResponse`, parsed `answer` and optional `reaction`, retry status,
+the voice-example limit used, and model and latency metadata. `elapsed_ms`
+includes any retry. Bridge timing and model label describe the final request
+when available. Keep private runs outside Git.
 
 ### Android build
 

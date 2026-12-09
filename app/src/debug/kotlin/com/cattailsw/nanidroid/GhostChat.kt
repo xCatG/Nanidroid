@@ -17,9 +17,8 @@ import com.cattailsw.nanidroid.ai.DialogueBeat
 import com.cattailsw.nanidroid.ai.GhostPersonaExtractor
 import com.cattailsw.nanidroid.ai.GhostPersonaProfile
 import com.cattailsw.nanidroid.ai.GhostReplyTurn
-import com.cattailsw.nanidroid.ai.buildReplyPrompt
 import com.cattailsw.nanidroid.ai.compileConversationToSakuraScript
-import com.cattailsw.nanidroid.ai.parseDuoReply
+import com.cattailsw.nanidroid.ai.generateReply
 import com.cattailsw.nanidroid.runtime.GhostRuntime
 import com.cattailsw.nanidroid.runtime.InteractionToken
 import com.cattailsw.nanidroid.runtime.PresentedInput
@@ -52,25 +51,10 @@ private suspend fun generateGhostReply(
     companion: String?,
     history: List<GhostReplyTurn>
 ): NanoCallResult<GhostReplyTurn> = withSharedNanoFastModel { model ->
-    suspend fun generate(examples: Int): GhostReplyTurn {
-        val prompt = persona.buildReplyPrompt(
-            "Use the visitor's language unless they request another.", user, speaker,
-            history = history, voiceExampleLimit = examples, allowReaction = companion != null
-        )
-        val request = nanoRequest(prompt.systemInstruction, "", prompt.userMessage, 96)
-        val raw = model.generateContent(request).candidates.firstOrNull()?.text.orEmpty().trim()
-        val (answer, reaction) = if (companion == null) raw to null else parseDuoReply(raw, speaker, companion)
-        return GhostReplyTurn(user, speaker, answer, reaction)
-    }
-
-    fun copied(line: String) = persona.samples.any { sample -> sample.beats.any { it.text.trim() == line } }
-    fun valid(turn: GhostReplyTurn) = turn.reply.isNotBlank() && !copied(turn.reply) &&
-        turn.reaction?.let { !copied(it.text) } != false
-
-    val first = generate(2)
-    val turn = if (valid(first)) first else generate(0)
-    check(valid(turn)) { "Nano could not produce an original reply for the selected character." }
-    turn
+    persona.generateReply(user, speaker, companion, history) { prompt, tokens ->
+        val request = nanoRequest(prompt.systemInstruction, "", prompt.userMessage, tokens)
+        model.generateContent(request).candidates.firstOrNull()?.text.orEmpty()
+    }.turn
 }
 
 @Composable

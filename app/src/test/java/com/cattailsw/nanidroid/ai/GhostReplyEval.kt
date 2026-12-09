@@ -9,50 +9,40 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import kotlin.time.TimeSource
+import kotlinx.coroutines.runBlocking
 
 private val gson = Gson()
+private const val NANO_MODEL_ID = "gemini-nano"
 
-/** JSONL input and output paths, passed via Gradle's --args. Relative NAR paths use the input's directory. */
+/** Relative fixture paths use the input JSONL file's directory. */
 fun main(args: Array<String>) {
     require(args.size == 2) { "Usage: evalGhostReplies --args='INPUT.jsonl NEW_OUTPUT.jsonl'" }
-    val input = File(args[0]).absoluteFile
-    val inputDirectory = requireNotNull(input.parentFile)
-    val output = File(args[1])
+    runGhostReplyEval(File(args[0]), File(args[1]), ::callBridge)
+}
+
+internal fun runGhostReplyEval(input: File, output: File, transport: (JsonObject) -> JsonObject) = runBlocking {
+    val inputDirectory = requireNotNull(input.absoluteFile.parentFile)
     input.bufferedReader().use { reader ->
         Files.newBufferedWriter(output.toPath(), StandardOpenOption.CREATE_NEW).use { writer ->
-            var lastArchive: File? = null
+            var lastSource: Pair<File, Boolean>? = null
             var lastProfile: GhostPersonaProfile? = null
             for ((index, line) in reader.lineSequence().withIndex()) {
                 if (line.isBlank()) continue
                 try {
                     val item = JsonParser.parseString(line).asJsonObject
-                    val archive = inputDirectory.resolve(item.text("archive")).canonicalFile
-                    val profile = lastProfile?.takeIf { archive == lastArchive }
-                        ?: GhostPersonaExtractor.extractFromArchive(archive)
-                    lastArchive = archive
-                    lastProfile = profile
-                    val speaker = item.get("speaker")?.asString ?: profile.sakuraName
-                    val history = item.getAsJsonArray("history")?.map { entry ->
-                        val turn = entry.asJsonObject
-                        GhostReplyTurn(turn.text("user"), turn.text("speaker"), turn.text("reply"))
-                    }.orEmpty()
-                    val limit = item.get("voiceExampleLimit")?.asInt ?: 2
-                    val prompt = profile.buildReplyPrompt(
-                        item.text("context"), item.text("user"), speaker, history, limit
-                    )
-                    val started = TimeSource.Monotonic.markNow()
-                    val reply = generateReply(prompt, item.get("cachedPrefix")?.asBoolean == true)
-                    val result = JsonObject().apply {
-                        item.get("sha256")?.let { add("sha256", it) }
-                        addProperty("voiceExampleLimit", limit)
-                        addProperty("ghost", profile.ghostName)
-                        addProperty("speaker", speaker)
-                        addProperty("system", prompt.systemInstruction)
-                        addProperty("prompt", prompt.userMessage)
-                        addProperty("response", reply)
-                        addProperty("elapsed_ms", started.elapsedNow().inWholeMilliseconds)
+                    val archive = item.get("archive")?.asString
+                    val directory = item.get("ghostDir")?.asString
+                    require((archive == null) != (directory == null)) { "Specify exactly one of archive or ghostDir" }
+                    val path = inputDirectory.resolve(archive ?: checkNotNull(directory)).canonicalFile
+                    val source = path to (archive != null)
+                    val profile = lastProfile?.takeIf { lastSource == source } ?: if (archive != null) {
+                        GhostPersonaExtractor.extractFromArchive(path)
+                    } else {
+                        GhostPersonaExtractor.extractFromDirectory(path)
                     }
-                    writer.appendLine(gson.toJson(result))
+                    lastSource = source
+                    lastProfile = profile
+                    writer.appendLine(gson.toJson(evaluateReply(item, profile, transport)))
                     writer.flush()
                 } catch (error: Exception) {
                     throw IllegalStateException("Evaluation failed on input line ${index + 1}", error)
@@ -62,20 +52,78 @@ fun main(args: Array<String>) {
     }
 }
 
+private suspend fun evaluateReply(
+    item: JsonObject,
+    profile: GhostPersonaProfile,
+    transport: (JsonObject) -> JsonObject
+): JsonObject {
+    val speaker = item.get("speaker")?.asString ?: profile.sakuraName
+    val companion = if (profile.hasKero && item.get("allowDuo")?.asBoolean != false) {
+        val other = if (speaker == profile.keroName) profile.sakuraName else profile.keroName
+        (item.get("companion")?.asString ?: other).takeIf { it.isNotBlank() && it != speaker }
+    } else {
+        null
+    }
+    val history = item.getAsJsonArray("history")?.map { entry ->
+        val turn = entry.asJsonObject
+        val reaction = turn.getAsJsonObject("reaction")?.let { SpokenReaction(it.text("speaker"), it.text("text")) }
+        GhostReplyTurn(turn.text("user"), turn.text("speaker"), turn.text("reply"), reaction)
+    }.orEmpty()
+    val started = TimeSource.Monotonic.markNow()
+    lateinit var response: JsonObject
+    val generation = profile.generateReply(
+        user = item.text("user"),
+        speaker = speaker,
+        companion = companion,
+        history = history,
+        context = item.get("context")?.asString ?: DEFAULT_GHOST_REPLY_CONTEXT,
+        maxOutputTokens = item.get("maxTokens")?.asInt ?: DEFAULT_GHOST_REPLY_TOKENS,
+        voiceExampleLimit = item.get("voiceExampleLimit")?.asInt ?: DEFAULT_GHOST_VOICE_EXAMPLES
+    ) { prompt, tokens ->
+        response = transport(bridgePayload(prompt, tokens, item.get("cachedPrefix")?.asBoolean == true))
+        response.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
+            ?.getAsJsonObject("message")?.get("content")?.asString.orEmpty()
+    }
+    return JsonObject().apply {
+        item.get("sha256")?.let { add("sha256", it) }
+        addProperty("ghost", profile.ghostName)
+        addProperty("speaker", speaker)
+        companion?.let { addProperty("companion", it) }
+        addProperty("allowReaction", companion != null)
+        addProperty("voiceExampleLimit", generation.voiceExampleLimitUsed)
+        addProperty("retried", generation.retried)
+        addProperty("system", generation.prompt.systemInstruction)
+        addProperty("prompt", generation.prompt.userMessage)
+        addProperty("rawResponse", generation.rawReply)
+        addProperty("answer", generation.turn.reply)
+        generation.turn.reaction?.let { add("reaction", gson.toJsonTree(it)) }
+        addProperty("model", response.get("model")?.asString ?: NANO_MODEL_ID)
+        response.get("model_label")?.let { add("model_label", it) }
+        response.get("model_ready_ms")?.let { add("model_ready_ms", it) }
+        (response.get("bridge_elapsed_ms") ?: response.get("elapsed_ms"))?.let { add("bridge_elapsed_ms", it) }
+        addProperty("elapsed_ms", started.elapsedNow().inWholeMilliseconds)
+    }
+}
+
 private fun JsonObject.text(key: String): String = requireNotNull(get(key)) { "Missing field: $key" }.asString
 
-private fun generateReply(prompt: GhostReplyPrompt, cachedPrefix: Boolean): String {
+private fun bridgePayload(prompt: GhostReplyPrompt, tokens: Int, cachedPrefix: Boolean): JsonObject {
     val user = if (cachedPrefix) prompt.userMessage.removePrefix(prompt.personaPrefix) else prompt.userMessage
     val payload = mutableMapOf(
-        "model" to "gemini-nano",
+        "model" to NANO_MODEL_ID,
         "temperature" to 0,
-        "max_tokens" to 192,
+        "max_tokens" to tokens,
+        "enable_thinking" to false,
         "messages" to listOf(
             mapOf("role" to "system", "content" to prompt.systemInstruction),
             mapOf("role" to "user", "content" to user)
         )
     )
     if (cachedPrefix) payload["persona_prefix"] = prompt.personaPrefix
+    return gson.toJsonTree(payload).asJsonObject
+}
+
+private fun callBridge(payload: JsonObject): JsonObject {
     val connection = URI("http://127.0.0.1:18080/v1/chat/completions").toURL().openConnection() as HttpURLConnection
     try {
         connection.requestMethod = "POST"
@@ -89,9 +137,7 @@ private fun generateReply(prompt: GhostReplyPrompt, cachedPrefix: Boolean): Stri
             val detail = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
             "Nano bridge returned HTTP ${connection.responseCode}: ${detail.orEmpty()}"
         }
-        val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JsonParser.parseReader(it) }
-        return body.asJsonObject.getAsJsonArray("choices")[0].asJsonObject
-            .getAsJsonObject("message").text("content").also { check(it.isNotBlank()) { "Empty Nano reply" } }
+        return connection.inputStream.bufferedReader(Charsets.UTF_8).use { JsonParser.parseReader(it).asJsonObject }
     } finally {
         connection.disconnect()
     }

@@ -179,23 +179,28 @@ class NanoLocalBridgeActivity : ComponentActivity() {
         }
         val userText = conversationParts.joinToString("\n\n").ifBlank { "Hello." }
         val systemText = systemParts.joinToString("\n\n").ifBlank { null }
+        val requestedThinking = json.opt("enable_thinking") as? Boolean
         val requestedTemp = if (json.has("temperature")) json.optDouble("temperature").toFloat() else null
         val requestedMaxTokens = if (json.has("max_tokens")) json.optInt("max_tokens") else 256
 
         try {
             var modelReadyAt = startedAt
+            var modelLabel: String? = null
             val callResult = withSharedNanoFastModel { model ->
                 modelReadyAt = SystemClock.elapsedRealtime()
+                modelLabel = (sharedNanoDownloadState().value as? NanoDownloadState.Ready)?.modelLabel
                 val prefix = json.optString("persona_prefix")
                 val request = if (json.has("persona_prefix") && systemText != null) {
                     nanoRequest(systemText, prefix, userText, requestedMaxTokens.coerceIn(16, 1024))
                 } else if (systemText != null) {
                     generateContentRequest(SystemInstruction(systemText), TextPart(userText)) {
+                        if (requestedThinking != null) enableThinking = requestedThinking
                         if (requestedTemp != null) temperature = requestedTemp
                         maxOutputTokens = requestedMaxTokens.coerceIn(16, 1024)
                     }
                 } else {
                     generateContentRequest(TextPart(userText)) {
+                        if (requestedThinking != null) enableThinking = requestedThinking
                         if (requestedTemp != null) temperature = requestedTemp
                         maxOutputTokens = requestedMaxTokens.coerceIn(16, 1024)
                     }
@@ -213,6 +218,7 @@ class NanoLocalBridgeActivity : ComponentActivity() {
                         .put("model_ready_ms", modelReadyAt - startedAt)
                         .put("elapsed_ms", elapsedMs)
                         .put("model", MODEL_ID)
+                        .put("model_label", modelLabel)
                         .put(
                             "choices",
                             JSONArray().put(
