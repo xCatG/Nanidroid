@@ -54,6 +54,17 @@ sealed interface ImportPromptResult {
     data class Unavailable(val message: String) : ImportPromptResult
 }
 
+enum class CommunicateOutcome {
+    ShioriHandled,
+
+    /** Accepted by the normal playback queue, which may already be playing another script. */
+    FallbackAccepted,
+    Unhandled,
+    Rejected,
+    DiscardedStale,
+    ShioriFailed
+}
+
 private fun PlaybackFrame.hasInteraction(): Boolean =
     input != null || sakura.choices.isNotEmpty() || kero.choices.isNotEmpty()
 
@@ -97,6 +108,7 @@ class GhostRuntime(
     ) {
         val queue = ArrayDeque<QueuedDialogue>()
         var dialogueVersion = 0L
+        var communicateVersion = 0L
 
         @Volatile var replacementGeneration = 0L
         val hostRequests = ArrayDeque<PendingHostRequest>()
@@ -386,6 +398,7 @@ class GhostRuntime(
         if (descriptor.directoryId == current.session.ghost.directoryId)
             return ImportPromptResult.Unavailable("Ghost is already active")
         availableChoiceKinds = availableChoiceKinds + (descriptor.directoryId to selected)
+        current.session.communicateVersion++
         sessionState = SessionState.Active(
             current.session,
             prompt = CandidatePrompt(
@@ -528,6 +541,52 @@ class GhostRuntime(
             publish(session)
             requestAction(session, generation, choice.event, requestEpoch)
         }
+    }
+
+    /**
+     * Offers chat to the active ghost first. A fallback supplies SakuraScript and runs off the
+     * runtime dispatcher. Cancellation and fallback failures propagate to the caller.
+     */
+    suspend fun submitCommunicate(
+        sessionId: Long,
+        text: String,
+        fallback: (suspend () -> String?)? = null
+    ): CommunicateOutcome = withContext(scope.coroutineContext.minusKey(Job)) {
+        val session = communicateOwner(sessionId)
+        if (session == null || !ScriptInput.isAllowed(text)) return@withContext CommunicateOutcome.Rejected
+
+        val attempt = ++session.communicateVersion
+        val dialogue = session.dialogueVersion
+        val generation = session.replacementGeneration
+        fun isCurrent(): Boolean = acceptsReply(session, generation) &&
+            session.dialogueVersion == dialogue && session.communicateVersion == attempt &&
+            communicateOwner(sessionId) === session
+
+        val response = request(
+            session, ShioriEvent("OnCommunicate", listOf("user", text)), generation, "Chat request failed"
+        )
+        if (!isCurrent()) return@withContext CommunicateOutcome.DiscardedStale
+        if (response == null || (response.reply.status != 200 && response.reply.status != 204)) {
+            return@withContext CommunicateOutcome.ShioriFailed
+        }
+        if (response.reply.status == 200 && !response.reply.value.isNullOrBlank()) {
+            enqueue(session, response)
+            publish(session)
+            return@withContext CommunicateOutcome.ShioriHandled
+        }
+        if (fallback == null) return@withContext CommunicateOutcome.Unhandled
+
+        val script = withContext(ioDispatcher) { fallback() }
+        if (!isCurrent()) return@withContext CommunicateOutcome.DiscardedStale
+        if (script.isNullOrBlank()) return@withContext CommunicateOutcome.Unhandled
+        enqueue(session, RequestedReply(ShioriReply(200, script), response.deliveryEpoch))
+        publish(session)
+        CommunicateOutcome.FallbackAccepted
+    }
+
+    private fun communicateOwner(sessionId: Long): Session? {
+        val active = sessionState as? SessionState.Active ?: return null
+        return active.session.takeIf { it.id == sessionId && active.prompt == null && !it.pendingInteraction() }
     }
 
     fun submitInput(token: InteractionToken, text: String) {
@@ -1249,7 +1308,10 @@ class GhostRuntime(
             textAdvanceSpeakers = emptySet(), animationRequests = emptyList(),
             surfaceChanges = emptyList(), hostCommands = emptyList()
         )
-        if (!prior.hasInteraction() && session.pendingInteraction()) session.coalesceClockReplies()
+        if (!prior.hasInteraction() && session.pendingInteraction()) {
+            session.communicateVersion++
+            session.coalesceClockReplies()
+        }
         session.animator?.let { animator ->
             animator.follow(playback)
             playback.animationRequests.forEach { animator.startExplicit(it.speaker, it.animationId) }
