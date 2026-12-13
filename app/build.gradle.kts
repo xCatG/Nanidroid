@@ -101,8 +101,10 @@ ktlint {
 }
 
 if (providers.gradleProperty("nanoSpikeSideBySide").isPresent) {
+    android.buildFeatures.resValues = true
     android.buildTypes.named("debug") {
         applicationIdSuffix = ".nanospike"
+        resValue("string", "app_name", "Nanidroid Nano Spike")
     }
 }
 
