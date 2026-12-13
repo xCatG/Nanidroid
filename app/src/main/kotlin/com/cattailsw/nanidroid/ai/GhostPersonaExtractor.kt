@@ -65,9 +65,17 @@ object GhostPersonaExtractor {
 
         val descriptFile = findRelativeFile(ghostRoot, "ghost/master/descript.txt")
         val descriptorFields = if (descriptFile != null && descriptFile.isFile) {
-            DescriptorReader.read(
-                ShellFiles.readAtMost(descriptFile, GHOST_DESCRIPTOR_LIMIT, "Ghost descriptor too large")
-            )
+            try {
+                DescriptorReader.read(
+                    ShellFiles.readAtMost(descriptFile, GHOST_DESCRIPTOR_LIMIT, "Ghost descriptor too large")
+                )
+            } catch (e: IllegalArgumentException) {
+                logger.warning("Skipping invalid ghost descriptor ${descriptFile.name}: ${e.message}")
+                emptyMap()
+            } catch (e: IOException) {
+                logger.warning("Skipping unreadable ghost descriptor ${descriptFile.name}: ${e.message}")
+                emptyMap()
+            }
         } else {
             emptyMap()
         }

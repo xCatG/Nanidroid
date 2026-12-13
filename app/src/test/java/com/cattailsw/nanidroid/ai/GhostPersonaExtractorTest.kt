@@ -1,5 +1,6 @@
 package com.cattailsw.nanidroid.ai
 
+import com.cattailsw.nanidroid.ghost.GHOST_DESCRIPTOR_LIMIT
 import com.cattailsw.nanidroid.install.NarArchiveReader
 import java.io.File
 import java.nio.charset.Charset
@@ -86,6 +87,22 @@ class GhostPersonaExtractorTest {
             undeclaredSjis,
             GhostPersonaExtractor.decodeDictionaryBytes(undeclaredSjis.toByteArray(Charset.forName("windows-31j")))
         )
+    }
+
+    @Test
+    fun extractFromDirectory_oversizedDescriptorKeepsDialogueAndUsesFallbackNames() {
+        val root = createSyntheticGhost("FallbackGhost", "Alice", "Bob", listOf(0, 10))
+        File(root, "ghost/master/descript.txt").appendText("x".repeat(GHOST_DESCRIPTOR_LIMIT))
+        File(root, "ghost/master/content.txt").writeText("""OnTalk,\0Hello %selfname!\1Hi %keroname!\e""")
+
+        val profile = GhostPersonaExtractor.extractFromDirectory(root)
+
+        assertEquals("FallbackGhost", profile.ghostName)
+        assertEquals("Sakura", profile.sakuraName)
+        assertEquals("Kero", profile.keroName)
+        assertEquals(null, profile.craftman)
+        assertEquals(setOf(0, 10), profile.availableSurfaces)
+        assertEquals(listOf("Hello Sakura!", "Hi Kero!"), profile.samples.single().beats.map { it.text })
     }
 
     @Test
