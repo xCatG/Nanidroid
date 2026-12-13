@@ -148,7 +148,7 @@ class NanoGhostLlmBackendTest {
     }
 
     @Test
-    fun checkingIsObservableAndOverlappingCallsShareOneDownloadAndWarmUp() = runTest {
+    fun checkingIsBusyAndLaterCallsShareOneDownloadAndWarmUp() = runTest {
         val checked = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()
         val model = Model(FeatureStatus.DOWNLOADABLE).apply {
@@ -167,12 +167,11 @@ class NanoGhostLlmBackendTest {
         runCurrent()
         assertEquals(NanoDownloadState.Checking, backend.downloadState.value)
 
-        val second = async { backend.generate(request) }
+        assertEquals(GhostLlmResult.Busy(), backend.generate(request))
         checked.complete(Unit)
         runCurrent()
 
         assertEquals(GhostLlmResult.Downloading(null, fastLabel), first.await())
-        assertTrue(second.await() is GhostLlmResult.Downloading)
         assertEquals(NanoDownloadState.Downloading(37, fastLabel), backend.downloadState.value)
         assertEquals(GhostLlmResult.Downloading(37, fastLabel), backend.generate(request))
         assertEquals(1, model.downloads)
@@ -346,10 +345,19 @@ class NanoGhostLlmBackendTest {
             }
         }
         val backend = backend(model)
-        val caller = launch { backend.generate(request) }
+        var callerSawCancellation = false
+        val caller = launch {
+            try {
+                backend.generate(request)
+            } catch (cancelled: CancellationException) {
+                callerSawCancellation = true
+                throw cancelled
+            }
+        }
         runCurrent()
         caller.cancelAndJoin()
         runCurrent()
+        assertTrue(callerSawCancellation)
         assertEquals(1, cancellations)
         try {
             withTimeout(50) { backend.generate(request) }
@@ -392,17 +400,36 @@ class NanoGhostLlmBackendTest {
     }
 
     @Test
-    fun closeCancelsBothInFlightAndQueuedGeneration() = runTest {
-        val model = Model().apply { onGenerate = { awaitCancellation() } }
+    fun concurrentGenerationReturnsBusyWithoutAdvancingTimeOrInterruptingFirstCall() = runTest {
+        val answer = CompletableDeferred<String>()
+        val model = Model().apply { onGenerate = { answer.await() } }
         val backend = backend(model)
         val first = async { backend.generate(request) }
-        val queued = async { backend.generate(request) }
+        runCurrent()
+        assertEquals(1, model.requests.size)
+
+        val second = async { backend.generate(request) }
+        runCurrent()
+        assertTrue(second.isCompleted)
+        assertEquals(GhostLlmResult.Busy(retryable = true), second.await())
+        assertTrue(first.isActive)
+        assertEquals(1, model.requests.size)
+
+        answer.complete("first")
+        assertEquals(GhostLlmResult.Ready("first", fastLabel), first.await())
+        backend.close()
+    }
+
+    @Test
+    fun closeDuringGenerationReturnsUnavailableToActiveCaller() = runTest {
+        val model = Model().apply { onGenerate = { awaitCancellation() } }
+        val backend = backend(model)
+        val caller = async { backend.generate(request) }
         runCurrent()
         assertEquals(1, model.requests.size)
         backend.close()
         runCurrent()
-        assertTrue(first.isCancelled)
-        assertTrue(queued.isCancelled)
+        assertEquals(GhostLlmResult.Unavailable, caller.await())
         assertEquals(1, model.closes)
         assertEquals(NanoDownloadState.Idle, backend.downloadState.value)
     }

@@ -25,6 +25,7 @@ sealed interface GhostLlmResult {
     data class Failed(val message: String, val retryable: Boolean) : GhostLlmResult
 }
 
+/** Concurrent requests can return [GhostLlmResult.Busy] immediately while the model is in use. */
 interface GhostLlmBackend {
     val downloadState: StateFlow<NanoDownloadState>
 
@@ -33,6 +34,9 @@ interface GhostLlmBackend {
 
     suspend fun generate(request: GhostLlmRequest): GhostLlmResult
 
-    /** Cancels outstanding work. Further requests return Unavailable. */
+    /**
+     * Cancels outstanding work. Interrupted and future calls return [GhostLlmResult.Unavailable]
+     * to active callers. Cancellation of the caller itself still propagates.
+     */
     fun close()
 }

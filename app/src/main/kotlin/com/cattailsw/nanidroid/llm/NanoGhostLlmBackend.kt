@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -113,12 +114,19 @@ internal class NanoGhostLlmBackend(
         currentCoroutineContext().ensureActive()
         if (!lifetime.isActive) return GhostLlmResult.Unavailable
         val call = scope.async {
-            withTimeoutOrNull(timeoutMs) {
-                mutex.withLock { useModel(request) }
-            } ?: GhostLlmResult.TimedOut()
+            if (!mutex.tryLock()) return@async GhostLlmResult.Busy()
+            try {
+                withTimeoutOrNull(timeoutMs) { useModel(request) } ?: GhostLlmResult.TimedOut()
+            } finally {
+                mutex.unlock()
+            }
         }
         return try {
             call.await()
+        } catch (cancelled: CancellationException) {
+            // Only close() makes an otherwise active caller lose the backend.
+            if (!currentCoroutineContext().isActive || lifetime.isActive) throw cancelled
+            GhostLlmResult.Unavailable
         } finally {
             // The backend owns the call so close() can cancel it. Also respect caller cancellation.
             call.cancel()
