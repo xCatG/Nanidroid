@@ -1,5 +1,7 @@
 package com.cattailsw.nanidroid.ai
 
+import java.lang.Character.UnicodeScript
+
 /** A completed interaction. Only actual user input and accepted dialogue belong here. */
 data class GhostReplyTurn(
     val user: String,
@@ -28,10 +30,15 @@ fun GhostPersonaProfile.buildReplyPrompt(
         else -> null
     }
     val duo = allowReaction && hasKero && scope != null && sakuraName != keroName
+    // A cast name can contain kana or Han characters even in an otherwise English line.
+    val names = listOf(ghostName, sakuraName, keroName).filter(String::isNotBlank)
+    fun languageOf(line: String) = inferLanguage(names.fold(line) { text, name -> text.replace(name, " ") })
+    val language = languageOf(user) ?: inferLanguage(user)
     fun examplesFor(role: String?, limit: Int) = samples.asSequence().flatMap { it.beats.asSequence() }
         .filter { it.speaker == role }
         .map { it.text }
         .filter { it.length in 1..100 }
+        .filter { languageOf(it) == language }
         .distinct().take(limit).toList()
     val persona = buildString {
         appendLine("Ghost: $ghostName")
@@ -63,14 +70,16 @@ fun GhostPersonaProfile.buildReplyPrompt(
         }
         append("Current user: $user")
     }
+    val direction = "Reply ONLY in ${language ?: "the visitor's language"}. " +
+        "Stay in character as $speaker of $ghostName. Never break character or claim to be an AI, assistant, or bot. "
     return GhostReplyPrompt(
-        systemInstruction = if (duo) {
-            "Write a brief exchange in the visitor's language. A answers the visitor first. " +
+        systemInstruction = direction + if (duo) {
+            "Write a brief exchange. A answers the visitor first. " +
                 "When the visitor is nosy, cheeky, or absurd, B chimes in with a short, witty " +
                 "in-character tsukkomi. For ordinary questions the reply alone is fine. " +
                 "Output A: followed by the answer, then optionally a new line B: followed by the comeback. " +
                 "Write spoken words only. Omit B if silent. Keep the facts and each character's voice."
-        } else "Write only the speaking character's next spoken line in the language of the scene. " +
+        } else "Write only the speaking character's next spoken line. " +
             "Answer the visitor as the character. Use the scene facts to answer or choose a concrete action. " +
             "If the facts already answer the question, give that answer instead of asking it back. " +
             "Respect corrections and distinguish the user from other characters. " +
@@ -78,4 +87,22 @@ fun GhostPersonaProfile.buildReplyPrompt(
         userMessage = context,
         personaPrefix = persona
     )
+}
+
+private fun inferLanguage(text: String): String? {
+    var hasHan = false
+    var hasLatin = false
+    for (codePoint in text.codePoints().iterator()) {
+        when (UnicodeScript.of(codePoint)) {
+            UnicodeScript.HIRAGANA, UnicodeScript.KATAKANA -> return "Japanese"
+            UnicodeScript.HAN -> hasHan = true
+            UnicodeScript.LATIN -> hasLatin = true
+            else -> Unit
+        }
+    }
+    return when {
+        hasHan -> "Chinese"
+        hasLatin -> "English"
+        else -> null
+    }
 }

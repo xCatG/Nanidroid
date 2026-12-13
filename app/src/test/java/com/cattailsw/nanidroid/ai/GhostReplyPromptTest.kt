@@ -1,5 +1,6 @@
 package com.cattailsw.nanidroid.ai
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -29,6 +30,48 @@ class GhostReplyPromptTest {
         assertTrue(prompt.userMessage.endsWith(question))
         assertFalse(prompt.systemInstruction.contains(question))
         assertFalse(profile.buildReplyPrompt(scene, question, "A visitor").userMessage.contains("Voice examples"))
+    }
+
+    @Test
+    fun matchesBothVoicesToTheVisitorBeforeLimitingExamples() {
+        val cast = profile.copy(
+            sakuraName = "郭嘉榆",
+            keroName = "ドロイド君",
+            samples = listOf(
+                DialogueSample(listOf(DialogueBeat("sakura", "今日は元気？"), DialogueBeat("kero", "ハロー！"))),
+                DialogueSample(listOf(DialogueBeat("sakura", "你好，我是郭嘉榆。"), DialogueBeat("kero", "我是ドロイド君。"))),
+                DialogueSample(listOf(DialogueBeat("sakura", "I'm 郭嘉榆."), DialogueBeat("kero", "I'm ドロイド君.")))
+            )
+        )
+        fun checkVoices(user: String, language: String, answer: String, reaction: String) {
+            val prompt = cast.buildReplyPrompt("", user, voiceExampleLimit = 1, allowReaction = true)
+            assertTrue(prompt.systemInstruction.contains("Reply ONLY in $language."))
+            assertTrue(prompt.userMessage.contains("Voice examples (style only):\n$answer\n"))
+            assertTrue(prompt.userMessage.contains("Companion voice example (style only): $reaction\n"))
+        }
+        checkVoices("Hi! Who are you?", "English", "I'm 郭嘉榆.", "I'm ドロイド君.")
+        checkVoices("今日はどんな気分？", "Japanese", "今日は元気？", "ハロー！")
+        checkVoices("嗨，今天過得怎麼樣？", "Chinese", "你好，我是郭嘉榆。", "我是ドロイド君。")
+    }
+
+    @Test
+    fun omitsMismatchedVoicesAndFallsBackWhenTheScriptIsUnknown() {
+        val duo = profile.buildReplyPrompt("", "ハロー", allowReaction = true)
+        assertTrue(duo.systemInstruction.contains("Reply ONLY in Japanese."))
+        assertFalse(duo.userMessage.contains("Good morning."))
+        assertFalse(duo.userMessage.contains("Hello."))
+        val solo = profile.buildReplyPrompt("", "123?", voiceExampleLimit = 0)
+        assertTrue(solo.systemInstruction.contains("Reply ONLY in the visitor's language."))
+        assertTrue(solo.systemInstruction.contains("Stay in character as Robin of The garden."))
+    }
+
+    @Test
+    fun removesEitherCastPrefixFromTaggedDuoLinesWithoutChangingAttribution() {
+        val (answer, reaction) = parseDuoReply("A: ドロイド君：元気だよ。\nB: 郭嘉榆: 今日は、お元気ですか？", "郭嘉榆", "ドロイド君")
+        assertEquals("元気だよ。", answer)
+        assertEquals(SpokenReaction("ドロイド君", "今日は、お元気ですか？"), reaction)
+        val (_, aside) = parseDuoReply("A: Hello.\nB: Robin, really?", "Robin", "Willow")
+        assertEquals(SpokenReaction("Willow", "Robin, really?"), aside)
     }
 
     @Test

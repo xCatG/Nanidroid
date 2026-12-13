@@ -1,5 +1,7 @@
 package com.cattailsw.nanidroid.ai
 
+import java.text.Normalizer
+
 internal const val DEFAULT_GHOST_REPLY_CONTEXT = "Use the visitor's language unless they request another."
 internal const val DEFAULT_GHOST_REPLY_TOKENS = 96
 internal const val DEFAULT_GHOST_VOICE_EXAMPLES = 2
@@ -42,7 +44,9 @@ internal suspend fun GhostPersonaProfile.generateReply(
         )
     }
 
-    fun copied(line: String) = samples.any { sample -> sample.beats.any { it.text.trim() == line } }
+    val visitorLine = user.normalizedForEcho()
+    fun copied(line: String) = line.normalizedForEcho() == visitorLine ||
+        samples.any { sample -> sample.beats.any { it.text.trim() == line } }
     fun valid(turn: GhostReplyTurn) = turn.reply.isNotBlank() && !copied(turn.reply) &&
         turn.reaction?.let { !copied(it.text) } != false
 
@@ -54,3 +58,8 @@ internal suspend fun GhostPersonaProfile.generateReply(
     }
     return retry
 }
+
+private val echoWhitespace = Regex("""\s+""")
+
+private fun String.normalizedForEcho() = Normalizer.normalize(this, Normalizer.Form.NFKC)
+    .trim().replace(echoWhitespace, " ")
