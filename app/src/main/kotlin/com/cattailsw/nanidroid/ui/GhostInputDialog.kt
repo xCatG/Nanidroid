@@ -44,8 +44,8 @@ fun GhostInputDialog(
     draft: String,
     onDraftChange: (String) -> Unit,
     onSubmit: (String) -> Unit,
-    onCancel: () -> Unit,
-    onBack: () -> Unit = onCancel,
+    onCancel: () -> Unit, onBack: () -> Unit = onCancel,
+    speakerOptions: (@Composable () -> Unit)? = null
 ) {
     var consumed by remember(input.token) { mutableStateOf(false) }
     fun submit() {
@@ -72,7 +72,7 @@ fun GhostInputDialog(
             ) {
                 if (landscape) {
                     Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        InputField(input, draft, onDraftChange, ::submit, Modifier.weight(1f))
+                        InputField(input, draft, onDraftChange, ::submit, Modifier.weight(1f), speakerOptions)
                         TextButton(onClick = { cancel() }, modifier = Modifier.semantics {
                             contentDescription = "Input Cancel"
                         }) { Text("Cancel") }
@@ -84,7 +84,7 @@ fun GhostInputDialog(
                     Column(Modifier.padding(16.dp)) {
                         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                             Text("Input", style = MaterialTheme.typography.headlineSmall)
-                            InputField(input, draft, onDraftChange, ::submit, Modifier.fillMaxWidth())
+                            InputField(input, draft, onDraftChange, ::submit, Modifier.fillMaxWidth(), speakerOptions)
                         }
                         Row(Modifier.align(Alignment.End)) {
                             TextButton(onClick = { cancel() }, modifier = Modifier.semantics {
@@ -102,8 +102,11 @@ fun GhostInputDialog(
 }
 
 @Composable
-private fun InputField(input: PresentedInput, draft: String, onDraftChange: (String) -> Unit,
-    onSubmit: () -> Unit, modifier: Modifier) {
+private fun InputField(
+    input: PresentedInput, draft: String, onDraftChange: (String) -> Unit,
+    onSubmit: () -> Unit, modifier: Modifier, speakerOptions: (@Composable () -> Unit)?
+) {
+    speakerOptions?.invoke()
     val focused = remember(input.token) { java.util.concurrent.atomic.AtomicBoolean(false) }
     OutlinedTextField(
         value = draft,
@@ -116,6 +119,6 @@ private fun InputField(input: PresentedInput, draft: String, onDraftChange: (Str
         singleLine = true,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { onSubmit() }),
-        label = { Text(input.boxId) },
+        label = { Text(input.boxId) }
     )
 }

@@ -11,4 +11,5 @@ data class BundledGhost(
     val content: String,
     val shellDirectory: File? = null,
     val sakuraName2: String = sakuraName,
+    val ghostRoot: File = File(directoryId)
 )
