@@ -61,11 +61,11 @@ dependencies {
   implementation(composeBom)
   androidTestImplementation(composeBom)
 
-  // Core Android dependencies
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
   implementation(libs.commons.compress)
+  implementation(libs.mlkit.genai.prompt)
 
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)

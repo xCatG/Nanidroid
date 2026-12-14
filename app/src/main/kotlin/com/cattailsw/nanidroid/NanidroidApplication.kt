@@ -15,6 +15,8 @@ import com.cattailsw.nanidroid.install.GhostImporter
 import com.cattailsw.nanidroid.install.ImportAttemptStore
 import com.cattailsw.nanidroid.install.ImportCoordinator
 import com.cattailsw.nanidroid.install.PrivateFiles
+import com.cattailsw.nanidroid.llm.GhostLlmBackend
+import com.cattailsw.nanidroid.llm.NanoGhostLlmBackend
 import com.cattailsw.nanidroid.runtime.GhostRuntime
 import com.cattailsw.nanidroid.runtime.HostNativePort
 import com.cattailsw.nanidroid.space.GhostSpaceCoordinator
@@ -33,6 +35,7 @@ import kotlinx.coroutines.withContext
 
 class NanidroidApplication : Application() {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val ghostLlmBackend: GhostLlmBackend by lazy { NanoGhostLlmBackend() }
     private val recovered = CompletableDeferred<Unit>()
     private val namespace = GhostStorageNamespace()
     private val logger = Logger.getLogger(NanidroidApplication::class.java.name)
@@ -76,7 +79,6 @@ class NanidroidApplication : Application() {
     val importAttemptStore by lazy {
         ImportAttemptStore.fromPreferences(getSharedPreferences("import_attempt", MODE_PRIVATE))
     }
-
     override fun onCreate() {
         super.onCreate()
         applicationScope.launch {
