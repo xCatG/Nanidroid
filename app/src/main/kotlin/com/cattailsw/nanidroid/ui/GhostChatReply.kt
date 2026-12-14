@@ -72,9 +72,8 @@ private fun GhostReplyTurn.toChatScript(
 
 // Playback may still be showing an earlier script. Record spoken lines from the accepted reply.
 internal fun StageState.Ready.shioriTurn(user: String, script: String): GhostReplyTurn {
-    val beats = GhostPersonaExtractor.parseSakuraScriptToBeats(script)
-    fun name(beat: DialogueBeat?) = if (beat?.speaker == "kero") keroName else sakuraName
-    val first = beats.firstOrNull()
-    val reaction = beats.getOrNull(1)?.let { SpokenReaction(name(it), it.text) }
-    return GhostReplyTurn(user, name(first), first?.text.orEmpty(), reaction)
+    val lines = GhostPersonaExtractor.parseSakuraScriptToBeats(script).map { beat ->
+        SpokenReaction(if (beat.speaker == "kero") keroName else sakuraName, beat.text)
+    }
+    return GhostReplyTurn(user, lines)
 }

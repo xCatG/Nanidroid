@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.cattailsw.nanidroid.ai.SpokenReaction
 import com.cattailsw.nanidroid.data.BootStateStore
 import com.cattailsw.nanidroid.engine.ShioriEngine
 import com.cattailsw.nanidroid.engine.ShioriEvent
@@ -79,6 +80,58 @@ class StageViewModelChatTest {
         response = ShioriReply(204)
         send("What now?")
         assertTrue(backend.requests.single().userMessage.contains("Earlier Kero: Good morning, User!"))
+    }
+
+    @Test
+    fun shioriKeepsEverySpeakerChangeInOneTurnForTheNextFallback() = runTest {
+        start()
+        response = ShioriReply(
+            200,
+            """\0Let me think.\1Any ideas?\0Meet me at the station.\1Look for the <A&B> sign.\e"""
+        )
+        send("Where should we meet?")
+        val turn = state.history.single()
+        assertEquals("Where should we meet?", turn.user)
+        assertEquals(
+            listOf(
+                SpokenReaction("Sakura", "Let me think."),
+                SpokenReaction("Kero", "Any ideas?"),
+                SpokenReaction("Sakura", "Meet me at the station."),
+                SpokenReaction("Kero", "Look for the <A&B> sign.")
+            ),
+            turn.lines
+        )
+
+        response = ShioriReply(204)
+        send("Which station?")
+        assertEquals(
+            listOf(
+                "Earlier user: Where should we meet?",
+                "Earlier Sakura: Let me think.",
+                "Earlier Kero: Any ideas?",
+                "Earlier Sakura: Meet me at the station.",
+                "Earlier Kero: Look for the &lt;A&amp;B&gt; sign.",
+                "Current user: Which station?"
+            ),
+            backend.requests.single().userMessage.lines().dropWhile { !it.startsWith("Earlier ") }
+        )
+    }
+
+    @Test
+    fun silentShioriScriptKeepsTheUserMessageWithoutInventingSpeech() = runTest {
+        start()
+        response = ShioriReply(200, """\1\s[12]\e""")
+        send("Smile!")
+        assertEquals("", state.draft)
+        assertTrue(state.history.single().lines.isEmpty())
+        assertTrue(backend.requests.isEmpty())
+
+        response = ShioriReply(204)
+        send("Happy?")
+        assertEquals(
+            listOf("Earlier user: Smile!", "Current user: Happy?"),
+            backend.requests.single().userMessage.lines().dropWhile { !it.startsWith("Earlier ") }
+        )
     }
 
     @Test
