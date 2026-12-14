@@ -40,9 +40,13 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -99,8 +103,12 @@ class GhostRuntime(
         val lease: NativeLease? = null,
         val isBundledDefault: Boolean = false
     ) {
+        val ghostRoot: File = ghost.ghostRoot
         val queue = ArrayDeque<QueuedDialogue>()
         var dialogueVersion = 0L
+        var communicateVersion = 0L
+            private set
+        var fallbackJob: Job? = null
 
         @Volatile var replacementGeneration = 0L
         val hostRequests = ArrayDeque<PendingHostRequest>()
@@ -121,6 +129,14 @@ class GhostRuntime(
         fun clearPendingMoves() { moves.forEach { it.pending = null } }
 
         fun pendingInteraction(): Boolean = frame.hasInteraction()
+
+        fun supersedeCommunication(): Long {
+            val version = ++communicateVersion
+            val previous = fallbackJob
+            fallbackJob = null
+            previous?.cancel()
+            return version
+        }
 
         fun coalesceClockReplies() {
             val latest = queue.filter { it.clockEventId != null }
@@ -545,6 +561,7 @@ class GhostRuntime(
         if (descriptor.directoryId == current.session.ghost.directoryId)
             return ImportPromptResult.Unavailable("Ghost is already active")
         availableChoiceKinds = availableChoiceKinds + (descriptor.directoryId to selected)
+        current.session.supersedeCommunication()
         sessionState = SessionState.Active(
             current.session,
             prompt = CandidatePrompt(
@@ -599,7 +616,7 @@ class GhostRuntime(
                             target.sakuraName,
                             "manual",
                             "",
-                            target.masterPath.parentFile?.parentFile?.absolutePath.orEmpty()
+                            target.ghostRoot.absolutePath
                         )
                     )
                 )
@@ -689,6 +706,71 @@ class GhostRuntime(
             publish(session)
             requestAction(session, generation, choice.event, requestEpoch)
         }
+    }
+
+    /**
+     * Offers chat to SHIORI first. The optional fallback runs on the IO dispatcher as a child
+     * of the caller. Superseding the turn cancels only that child, never the caller.
+     */
+    suspend fun submitCommunicate(
+        sessionId: Long,
+        text: String,
+        fallback: (suspend (CommunicateContext) -> CommunicateFallbackReply?)? = null
+    ): CommunicateOutcome = try {
+        withContext(scope.coroutineContext.minusKey(Job)) {
+            val session = communicateOwner(sessionId) ?: return@withContext CommunicateOutcome.Rejected
+            if (text.length > MAX_CHAT_LENGTH || text.isBlank() || !ScriptInput.isAllowed(text)) {
+                return@withContext CommunicateOutcome.Rejected
+            }
+
+            val attempt = session.supersedeCommunication()
+            val generation = session.replacementGeneration
+
+            // Timer and follow-up dialogue may advance dialogueVersion while chat is in flight.
+            fun isCurrent() = acceptsReply(session, generation) &&
+                session.communicateVersion == attempt && communicateOwner(sessionId) === session
+
+            val response = request(
+                session, ShioriEvent("OnCommunicate", listOf("user", text)), generation, "Chat request failed"
+            ) ?: return@withContext CommunicateOutcome.ShioriFailed
+            ensureActive()
+            if (!isCurrent()) return@withContext CommunicateOutcome.DiscardedStale
+            if (response.reply.status != 200 && response.reply.status != 204) {
+                return@withContext CommunicateOutcome.ShioriFailed
+            }
+            if (response.reply.status == 200 && !response.reply.value.isNullOrBlank()) {
+                enqueue(session, response)
+                publish(session)
+                return@withContext CommunicateOutcome.ShioriHandled
+            }
+            if (fallback == null) return@withContext CommunicateOutcome.Unhandled
+
+            val ghost = session.ghost
+            val context = CommunicateContext(
+                session.id, ghost.name, ghost.sakuraName, ghost.keroName, session.ghostRoot
+            )
+            val job = async(ioDispatcher, start = CoroutineStart.LAZY) { fallback(context)?.toScript() }
+            session.fallbackJob = job
+            val script = try {
+                job.await()
+            } finally {
+                if (session.fallbackJob === job) session.fallbackJob = null
+            }
+            ensureActive()
+            if (!isCurrent()) return@withContext CommunicateOutcome.DiscardedStale
+            if (script == null) return@withContext CommunicateOutcome.Unhandled
+            enqueue(session, RequestedReply(ShioriReply(200, script), response.deliveryEpoch))
+            publish(session)
+            CommunicateOutcome.FallbackAccepted
+        }
+    } catch (cancelled: CancellationException) {
+        if (!currentCoroutineContext().isActive) throw cancelled
+        CommunicateOutcome.DiscardedStale
+    }
+
+    private fun communicateOwner(sessionId: Long): Session? {
+        val active = sessionState as? SessionState.Active ?: return null
+        return active.session.takeIf { it.id == sessionId && active.prompt == null && !it.pendingInteraction() }
     }
 
     fun submitInput(token: InteractionToken, text: String) {
@@ -1429,6 +1511,7 @@ class GhostRuntime(
         (sessionState as? SessionState.Active)?.session?.id == session.id
 
     private fun clearDialogue(session: Session) {
+        session.supersedeCommunication()
         clearMoveSubmissions()
         session.clearPendingMoves()
         session.dialogueVersion++
@@ -1495,7 +1578,10 @@ class GhostRuntime(
             textAdvanceSpeakers = emptySet(), animationRequests = emptyList(),
             surfaceChanges = emptyList(), hostCommands = emptyList()
         )
-        if (!prior.hasInteraction() && session.pendingInteraction()) session.coalesceClockReplies()
+        if (!prior.hasInteraction() && session.pendingInteraction()) {
+            session.supersedeCommunication()
+            session.coalesceClockReplies()
+        }
         session.animator?.let { animator ->
             animator.follow(playback)
             playback.animationRequests.forEach { animator.startExplicit(it.speaker, it.animationId) }
@@ -1690,9 +1776,7 @@ class GhostRuntime(
 
     private fun isBundledDescriptor(descriptor: GhostDescriptor, base: BundledGhost): Boolean {
         if (descriptor.directoryId != base.directoryId) return false
-        val shell = base.shellDirectory ?: return false
-        val root = shell.parentFile?.parentFile ?: return false
-        return descriptor.masterPath.canonicalFile == File(root, "ghost/master").canonicalFile
+        return descriptor.masterPath.canonicalFile == File(base.ghostRoot, "ghost/master").canonicalFile
     }
 
     private suspend fun loadShell(session: Session): ShellCatalog? =
@@ -1703,14 +1787,19 @@ class GhostRuntime(
         return (bundledEngineFactory ?: engineFactory)(ghost).also { bundledEngine = it }
     }
 
+    private val GhostDescriptor.ghostRoot: File
+        get() = requireNotNull(masterPath.parentFile?.parentFile)
+
     private fun descriptorGhost(descriptor: GhostDescriptor) = BundledGhost(
         descriptor.directoryId, descriptor.displayName, descriptor.sakuraName,
         descriptor.keroName, descriptor.surfaces, "",
-        File(descriptor.masterPath.parentFile.parentFile, "shell/master"),
-        descriptor.sakuraName2
+        File(descriptor.ghostRoot, "shell/master"), descriptor.sakuraName2,
+        ghostRoot = descriptor.ghostRoot
     )
 
     private companion object {
+        const val MAX_CHAT_LENGTH = 500
+
         // Retain the reached FIFO prefix; excess requests cannot trap the UI in an unbounded backlog.
         const val MAX_PENDING_HOST_REQUESTS = 32
         val NATIVE_KINDS = setOf(EngineKind.SATORI, EngineKind.KAWARI, EngineKind.YAYA)

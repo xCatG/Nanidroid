@@ -561,4 +561,19 @@ class ScriptPlayerTest {
             "Welcom to the offical MAN Software menu. Please make a selection when you are ready.", frame.sakura.text
         )
     }
+
+    @Test fun initialFrameCarriesOnlySurfacesAndVisibilityIntoTheNewScript() {
+        val prior = ScriptPlayer("""\s[4]\_qOld\q[Choose,choice]\1\s[-1]\![open,inputbox,box]""").advanceBy(0)
+        val player = ScriptPlayer("""\s[4]\_w[50]\1\s[12]\_qNew\e""", initialFrame = prior)
+
+        val start = player.advanceBy(0)
+        assertEquals(SpeakerFrame(4, true, "", false), start.sakura)
+        assertEquals(SpeakerFrame(-1, false, "", false), start.kero)
+        assertNull(start.input)
+        assertTrue(start.surfaceChanges.isEmpty())
+
+        val next = player.advanceBy(50)
+        assertEquals(listOf(SurfaceChange(4, 12)), next.surfaceChanges)
+        assertEquals(SpeakerFrame(12, true, "New", true), next.kero)
+    }
 }

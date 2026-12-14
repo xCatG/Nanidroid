@@ -95,7 +95,8 @@ class BundledGhostRepository(
             surfaces = surfaces,
             content = boundedBytes(contentFile).toString(Charsets.UTF_8),
             shellDirectory = shell,
-            sakuraName2 = DescriptorReader.sakuraName2(descriptor)
+            sakuraName2 = DescriptorReader.sakuraName2(descriptor),
+            ghostRoot = root
         )
     }
 
