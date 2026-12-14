@@ -1,6 +1,8 @@
 <resources>
     <string name="debug_tools_title">デバッグツール</string>
     <string name="action_close">閉じる</string>
+    <string name="ghost_help_ask">Nanidroidに質問する</string>
+    <string name="ghost_help_open_ghosts">ゴースト管理を開く</string>
     <string name="stage_ghosts">ゴースト切り替え</string>
     <string name="stage_about">このアプリについて</string>
     <string name="stage_bounds">タッチ範囲</string>

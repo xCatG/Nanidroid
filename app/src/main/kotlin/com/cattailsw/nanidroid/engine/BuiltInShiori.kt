@@ -5,9 +5,16 @@ import com.cattailsw.nanidroid.runtime.SakuraScriptText
 class BuiltInShiori private constructor(
     content: String,
     private val bundledMode: Boolean,
-    internal val developerCommandsEnabled: Boolean
+    internal val developerCommandsEnabled: Boolean,
+    private val helpPrompt: HelpPrompt? = null
 ) : ShioriEngine {
     constructor(content: String) : this(content, false, false)
+
+    class HelpPrompt(
+        val askLabel: String,
+        val openGhostsLabel: String,
+        val classify: suspend (String) -> HelpClassification
+    )
 
     private data class Selector(val event: String, val reference3: Int?, val debug: Boolean)
     private val variants = mutableMapOf<Selector, String>()
@@ -19,6 +26,28 @@ class BuiltInShiori private constructor(
     }
 
     override suspend fun request(event: ShioriEvent): ShioriReply {
+        val prompt = helpPrompt ?: return authoredReply(event)
+        if (event.id == ASK_HELP_EVENT) {
+            return ShioriReply(200, "\\![open,inputbox,$ASK_HELP_INPUT]\\e")
+        }
+        if (event.id != "OnUserInput" || event.references.firstOrNull() != ASK_HELP_INPUT) {
+            return authoredReply(event)
+        }
+
+        val topic = prompt.classify(event.references.getOrNull(1).orEmpty())
+        val answer = when (topic) {
+            HelpClassification.INTRO -> scripts["OnNanidroidIntro"]
+            HelpClassification.IMPORT -> scripts["OnNanidroidImportHelp"]
+            HelpClassification.CONTROLS -> scripts["OnNanidroidInteractionHelp"]
+            HelpClassification.UNKNOWN -> null
+        } ?: return authoredReply(ShioriEvent(HELP_EVENT))
+        val value = if (topic == HelpClassification.IMPORT && OPEN_GHOSTS_EVENT in scripts) {
+            withChoice(answer, prompt.openGhostsLabel, OPEN_GHOSTS_EVENT)
+        } else answer
+        return ShioriReply(200, value)
+    }
+
+    private fun authoredReply(event: ShioriEvent): ShioriReply {
         if ('@' in event.id && selector(event.id) != null) return ShioriReply(204)
         val reference3 = event.references.getOrNull(3)?.let(::canonicalInt)
         val mouseEligible = event.id !in MOUSE_EVENTS ||
@@ -34,13 +63,27 @@ class BuiltInShiori private constructor(
         } else {
             return ShioriReply(204)
         }
-        val value = if (event.id == "OnGhostChanging" || event.id == "OnGhostChanged") {
-            script.replace("%1\$s", SakuraScriptText.escape(event.references.firstOrNull().orEmpty()))
-        } else script
+        // The dictionary decides which tap opens help, including in customized installations.
+        val opensHelp = event.id == HELP_EVENT ||
+            (event.id == "OnMouseClick" && mouseEligible && script == scripts[HELP_EVENT])
+        val value = when {
+            helpPrompt != null && opensHelp -> withChoice(script, helpPrompt.askLabel, ASK_HELP_EVENT)
+            event.id == "OnGhostChanging" || event.id == "OnGhostChanged" ->
+                script.replace("%1\$s", SakuraScriptText.escape(event.references.firstOrNull().orEmpty()))
+            else -> script
+        }
         return ShioriReply(200, value)
     }
 
+    private fun withChoice(script: String, label: String, event: String): String =
+        script.removeSuffix("\\e") + "\\n\\q[${SakuraScriptText.escape(label)},$event]\\e"
+
     companion object {
+        private const val HELP_EVENT = "OnNanidroidHelp"
+        private const val ASK_HELP_EVENT = "OnNanidroidAsk"
+        private const val ASK_HELP_INPUT = "nanidroid-ask-help"
+        private const val OPEN_GHOSTS_EVENT = "OnNanidroidOpenGhosts"
+
         internal fun dictionaryEntries(content: String): Map<String, String> = buildMap {
             content.removePrefix("\uFEFF").split(Regex("\r\n|\n")).forEach { line ->
                 if (line.isEmpty() || line.startsWith(';')) return@forEach
@@ -61,7 +104,10 @@ class BuiltInShiori private constructor(
                 match.groupValues[3].isNotEmpty()
             )
         }
-        fun bundled(content: String, debugToolsEnabled: Boolean): BuiltInShiori =
-            BuiltInShiori(content, true, debugToolsEnabled)
+        fun bundled(
+            content: String,
+            debugToolsEnabled: Boolean,
+            helpPrompt: HelpPrompt? = null
+        ): BuiltInShiori = BuiltInShiori(content, true, debugToolsEnabled, helpPrompt.takeIf { debugToolsEnabled })
     }
 }

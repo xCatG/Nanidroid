@@ -2,10 +2,12 @@ package com.cattailsw.nanidroid
 
 import android.app.Application
 import android.content.pm.ApplicationInfo
+import android.content.res.Configuration
 import com.cattailsw.nanidroid.data.PreferencesBootStateStore
 import com.cattailsw.nanidroid.data.PreferencesLastGhostStore
 import com.cattailsw.nanidroid.engine.BuiltInShiori
 import com.cattailsw.nanidroid.engine.NativeShioriHost
+import com.cattailsw.nanidroid.ghost.BuiltInDictionaryLocale
 import com.cattailsw.nanidroid.ghost.BundledGhostInstall
 import com.cattailsw.nanidroid.ghost.BundledGhostRepository
 import com.cattailsw.nanidroid.ghost.CachedSurfaceImageLoader
@@ -15,6 +17,7 @@ import com.cattailsw.nanidroid.install.GhostImporter
 import com.cattailsw.nanidroid.install.ImportAttemptStore
 import com.cattailsw.nanidroid.install.ImportCoordinator
 import com.cattailsw.nanidroid.install.PrivateFiles
+import com.cattailsw.nanidroid.llm.GhostHelpClassifier
 import com.cattailsw.nanidroid.llm.GhostLlmBackend
 import com.cattailsw.nanidroid.llm.NanoGhostLlmBackend
 import com.cattailsw.nanidroid.runtime.GhostRuntime
@@ -24,6 +27,7 @@ import com.cattailsw.nanidroid.space.GhostStorageManager
 import com.cattailsw.nanidroid.space.GhostStorageNamespace
 import com.cattailsw.nanidroid.util.bestEffort
 import java.nio.file.Path
+import java.util.Locale
 import java.util.logging.Logger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +40,7 @@ import kotlinx.coroutines.withContext
 class NanidroidApplication : Application() {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val ghostLlmBackend: GhostLlmBackend by lazy { NanoGhostLlmBackend() }
+    private val helpClassifier by lazy { GhostHelpClassifier(ghostLlmBackend) }
     private val recovered = CompletableDeferred<Unit>()
     private val namespace = GhostStorageNamespace()
     private val logger = Logger.getLogger(NanidroidApplication::class.java.name)
@@ -106,6 +111,17 @@ class NanidroidApplication : Application() {
         }
     }
 
+    private fun bundledHelpPrompt(): BuiltInShiori.HelpPrompt {
+        // These choices appear inside the dialogue, which defaults to Japanese for unsupported locales.
+        val language = BuiltInDictionaryLocale.bundledFolder(resources.configuration.locales[0])
+        val dialogue = createConfigurationContext(Configuration().apply { setLocale(Locale.forLanguageTag(language)) })
+        return BuiltInShiori.HelpPrompt(
+            askLabel = dialogue.getString(R.string.ghost_help_ask),
+            openGhostsLabel = dialogue.getString(R.string.ghost_help_open_ghosts),
+            classify = { helpClassifier.classify(it) }
+        )
+    }
+
     val runtime: GhostRuntime by lazy {
         GhostRuntime(
             loadGhost = {
@@ -117,7 +133,8 @@ class NanidroidApplication : Application() {
             bundledEngineFactory = {
                 BuiltInShiori.bundled(
                     it.content,
-                    applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+                    debugToolsEnabled = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0,
+                    helpPrompt = bundledHelpPrompt()
                 )
             },
             bootState = bootState,

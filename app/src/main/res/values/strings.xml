@@ -1,6 +1,8 @@
 <resources>
     <string name="debug_tools_title">Debug tools</string>
     <string name="action_close">Close</string>
+    <string name="ghost_help_ask">Ask Nanidroid</string>
+    <string name="ghost_help_open_ghosts">Open Ghosts</string>
     <string name="app_name" translatable="false">Nanidroid</string>
     <string name="stage_ghosts">Ghosts</string>
     <string name="stage_about">About</string>
