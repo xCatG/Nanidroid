@@ -1,6 +1,9 @@
 package com.cattailsw.nanidroid.ui
 
-import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.cattailsw.nanidroid.data.BootStateStore
 import com.cattailsw.nanidroid.engine.ShioriEngine
 import com.cattailsw.nanidroid.engine.ShioriEvent
@@ -12,10 +15,10 @@ import com.cattailsw.nanidroid.llm.GhostLlmResult
 import com.cattailsw.nanidroid.llm.NanoDownloadState
 import com.cattailsw.nanidroid.runtime.GhostRuntime
 import com.cattailsw.nanidroid.runtime.StageState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -42,6 +45,8 @@ class StageViewModelChatTest {
 
     private val backend = FakeGhostLlmBackend()
     private val messages = mutableListOf<String>()
+    private val store = ViewModelStore()
+    private lateinit var factory: ViewModelProvider.Factory
     private lateinit var model: StageViewModel
     private val chat get() = model.chat
     private val state get() = chat.state.value
@@ -55,7 +60,7 @@ class StageViewModelChatTest {
 
     @After
     fun tearDown() {
-        if (::model.isInitialized) model.viewModelScope.cancel()
+        store.clear()
         Dispatchers.resetMain()
     }
 
@@ -185,6 +190,67 @@ class StageViewModelChatTest {
     }
 
     @Test
+    fun configurationChangeRetainsPendingReplyWithoutReleasingTheModel() = runTest {
+        start()
+        val reply = CompletableDeferred<GhostLlmResult>()
+        backend.onGenerate = { reply.await() }
+        send("Still there?")
+        val pending = state
+        assertTrue(pending.isGenerating)
+
+        // A configuration change pauses the stage and reuses its store, skipping onHostStop().
+        val original = model
+        model.setResumed(false)
+        runCurrent()
+        model = acquireModel()
+        model.start("en")
+        model.setResumed(true)
+        runCurrent()
+        assertSame(original, model)
+        assertEquals(pending, state)
+        assertEquals(0, backend.releaseCalls)
+
+        reply.complete(GhostLlmResult.Ready("Still here!", "Fake"))
+        runCurrent()
+        assertEquals("Still here!", state.history.single().reply)
+        assertEquals(1, backend.requests.size)
+    }
+
+    @Test
+    fun clearingViewModelCancelsItsWorkAndLeavesSharedBackendUsable() = runTest {
+        start()
+        var cancelled = false
+        backend.onGenerate = {
+            try {
+                awaitCancellation()
+            } finally {
+                cancelled = true
+            }
+        }
+        send("Wait")
+        assertTrue(state.isGenerating)
+        store.clear()
+        runCurrent()
+        assertTrue(cancelled)
+        assertFalse(backend.closed)
+        assertEquals(0, backend.releaseCalls)
+        assertEquals(GhostLlmResult.Ready("", "Fake"), backend.warmUp())
+    }
+
+    @Test
+    fun missingBackendStillAllowsShioriAndReportsUnavailableForFallback() = runTest {
+        start { StageViewModel(it) }
+        response = ShioriReply(200, """\0\_qWelcome!\e""")
+        send("Hi")
+        assertEquals("Welcome!", state.history.single().reply)
+        response = ShioriReply(204)
+        send("More")
+        assertEquals(GhostChatStatus.Unavailable, state.status)
+        assertEquals("More", state.draft)
+        assertEquals(1, state.history.size)
+    }
+
+    @Test
     fun hostStopCancelsActualGenerationAndReleasesWithoutClosing() = runTest {
         start()
         var cancelled = false
@@ -244,7 +310,11 @@ class StageViewModelChatTest {
         runCurrent()
     }
 
-    private suspend fun TestScope.start() {
+    private fun acquireModel() = ViewModelProvider.create(store, factory)[StageViewModel::class]
+
+    private suspend fun TestScope.start(
+        createModel: (GhostRuntime) -> StageViewModel = { StageViewModel(it, ghostLlmBackend = backend) }
+    ) {
         val master = folder.newFolder("ghost", "master")
         master.resolve("descript.txt").writeText("name,Test\nsakura.name,Sakura\nkero.name,Kero\n")
         master.resolve("content.txt").writeText("""OnTalk,\0\s[3]Greetings!\1\s[12]Good evening!\e""")
@@ -277,7 +347,8 @@ class StageViewModelChatTest {
             ioDispatcher = StandardTestDispatcher(testScheduler),
             elapsedRealtime = { testScheduler.currentTime }
         )
-        model = StageViewModel(runtime, ghostLlmBackend = backend)
+        factory = viewModelFactory { initializer { createModel(runtime) } }
+        model = acquireModel()
         model.start("en")
         model.setResumed(true)
         val chatState = chat.state

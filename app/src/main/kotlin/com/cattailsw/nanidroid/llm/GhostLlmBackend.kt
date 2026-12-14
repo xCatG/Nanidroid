@@ -1,6 +1,8 @@
 package com.cattailsw.nanidroid.llm
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 data class GhostLlmRequest(
     val systemInstruction: String?,
@@ -42,4 +44,14 @@ interface GhostLlmBackend {
      * to active callers. Cancellation of the caller itself still propagates.
      */
     fun close()
+}
+
+/** Hosts without an injected model can still use SHIORI without initializing ML Kit. */
+internal object UnavailableGhostLlmBackend : GhostLlmBackend {
+    override val downloadState = MutableStateFlow<NanoDownloadState>(NanoDownloadState.Unavailable).asStateFlow()
+
+    override suspend fun warmUp() = GhostLlmResult.Unavailable
+    override suspend fun generate(request: GhostLlmRequest) = GhostLlmResult.Unavailable
+    override fun release() = Unit
+    override fun close() = Unit
 }

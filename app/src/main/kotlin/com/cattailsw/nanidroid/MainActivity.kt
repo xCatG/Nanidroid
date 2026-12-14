@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
             ): T =
                 StageViewModel(
                     app.runtime, app.importCoordinator, extras.createSavedStateHandle(),
-                    app.importAttemptStore, app.createGhostLlmBackend()
+                    app.importAttemptStore, app.ghostLlmBackend
                 ) as T
         }
     }
@@ -140,7 +140,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        viewModel.onHostStop()
+        if (!isChangingConfigurations) viewModel.onHostStop()
         importPicker.onStop(isChangingConfigurations)
         super.onStop()
     }
