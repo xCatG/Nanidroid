@@ -11,6 +11,8 @@ class FakeGhostLlmBackend(
     val requests = mutableListOf<GhostLlmRequest>()
     var warmUpCalls = 0
         private set
+    var releaseCalls = 0
+        private set
     var closed = false
         private set
 
@@ -24,6 +26,11 @@ class FakeGhostLlmBackend(
         if (closed) return GhostLlmResult.Unavailable
         requests += request
         return onGenerate(request)
+    }
+
+    override fun release() {
+        releaseCalls++
+        downloadState.value = NanoDownloadState.Idle
     }
 
     override fun close() {

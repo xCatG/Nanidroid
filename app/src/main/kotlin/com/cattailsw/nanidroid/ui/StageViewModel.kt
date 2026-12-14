@@ -7,6 +7,8 @@ import com.cattailsw.nanidroid.install.ImportAttemptStore
 import com.cattailsw.nanidroid.install.ImportCoordinator
 import com.cattailsw.nanidroid.install.ImportOrigin
 import com.cattailsw.nanidroid.install.ImportPickerController
+import com.cattailsw.nanidroid.llm.GhostLlmBackend
+import com.cattailsw.nanidroid.llm.UnavailableGhostLlmBackend
 import com.cattailsw.nanidroid.runtime.DialogueToken
 import com.cattailsw.nanidroid.runtime.GhostRuntime
 import com.cattailsw.nanidroid.runtime.InteractionToken
@@ -19,9 +21,14 @@ class StageViewModel(
     private val runtime: GhostRuntime,
     private val coordinator: ImportCoordinator? = null,
     private val saved: SavedStateHandle = SavedStateHandle(),
-    private val attempts: ImportAttemptStore? = null
+    private val attempts: ImportAttemptStore? = null,
+    ghostLlmBackend: GhostLlmBackend = UnavailableGhostLlmBackend
 ) : ViewModel() {
     val state: StateFlow<StageState> = runtime.state
+    val chat by lazy { GhostChatController(runtime, ghostLlmBackend, viewModelScope) }
+
+    fun onHostStop() = chat.onHostStop()
+
     private val picker = ImportPickerController(ImportOrigin.STAGE, coordinator, saved, attempts, viewModelScope)
     val importState = picker.state
     val importInterrupted = picker.interrupted

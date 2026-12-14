@@ -12,6 +12,7 @@ import com.google.mlkit.genai.prompt.TextPart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -24,6 +25,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -417,6 +419,69 @@ class NanoGhostLlmBackendTest {
 
         answer.complete("first")
         assertEquals(GhostLlmResult.Ready("first", fastLabel), first.await())
+        backend.close()
+    }
+
+    @Test
+    fun releaseCancelsGenerationAndRecreatesAClientOnlyOnTheNextRequest() = runTest {
+        val first = Model().apply { onGenerate = { awaitCancellation() } }
+        val next = Model()
+        val models = ArrayDeque(listOf(first, next))
+        val backend = NanoGhostLlmBackend(
+            factory = { models.removeFirst() },
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
+        val caller = async { backend.generate(request) }
+        runCurrent()
+        assertEquals(1, first.requests.size)
+
+        backend.release()
+        assertEquals(GhostLlmResult.Unavailable, caller.await())
+        assertEquals(1, first.closes)
+        assertEquals(1, models.size)
+        assertEquals(NanoDownloadState.Idle, backend.downloadState.value)
+
+        assertEquals(GhostLlmResult.Ready("answer", fastLabel), backend.generate(request))
+        assertEquals(1, next.requests.size)
+        assertEquals(1, next.warmUps)
+        backend.release()
+        assertEquals(1, next.closes)
+        backend.close()
+        assertEquals(GhostLlmResult.Unavailable, backend.warmUp())
+    }
+
+    @Test
+    fun immediateWarmUpAfterReleaseWaitsForTheOldDownloadToUnwind() = runTest {
+        val finishCleanup = CompletableDeferred<Unit>()
+        val old = Model(FeatureStatus.DOWNLOADABLE).apply {
+            events = flow {
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) { finishCleanup.await() }
+                }
+            }
+        }
+        val next = Model()
+        val models = ArrayDeque(listOf(old, next))
+        val backend = NanoGhostLlmBackend(
+            factory = { models.removeFirst() },
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
+        assertEquals(GhostLlmResult.Downloading(null, fastLabel), backend.warmUp())
+        runCurrent()
+        backend.release()
+        val retry = async { backend.warmUp() }
+        runCurrent()
+        assertFalse(retry.isCompleted)
+        assertEquals(0, old.closes)
+        assertEquals(1, models.size)
+
+        finishCleanup.complete(Unit)
+        assertEquals(GhostLlmResult.Ready("", fastLabel), retry.await())
+        assertEquals(1, old.closes)
+        assertEquals(1, next.warmUps)
+        assertEquals(NanoDownloadState.Ready(fastLabel), backend.downloadState.value)
         backend.close()
     }
 

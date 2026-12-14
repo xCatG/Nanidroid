@@ -2,13 +2,16 @@ package com.cattailsw.nanidroid.ai
 
 import java.lang.Character.UnicodeScript
 
-/** A completed interaction. Only actual user input and accepted dialogue belong here. */
-data class GhostReplyTurn(
-    val user: String,
-    val speaker: String,
-    val reply: String,
-    val reaction: SpokenReaction? = null
-)
+/** Accepted speech in playback order. A silent SHIORI script leaves only the user's message. */
+data class GhostReplyTurn(val user: String, val lines: List<SpokenReaction>) {
+    // Generated replies have a lead answer and at most one companion reaction.
+    constructor(user: String, speaker: String, reply: String, reaction: SpokenReaction? = null) :
+        this(user, listOfNotNull(SpokenReaction(speaker, reply), reaction))
+
+    val speaker get() = lines.firstOrNull()?.speaker.orEmpty()
+    val reply get() = lines.firstOrNull()?.text.orEmpty()
+    val reaction get() = lines.getOrNull(1)
+}
 
 data class SpokenReaction(val speaker: String, val text: String)
 
@@ -82,9 +85,8 @@ fun GhostPersonaProfile.buildReplyPrompt(
         if (scene.isNotBlank()) appendLine("Current scene: ${scene.escapePromptText()}")
         for (turn in history.takeLast(3)) {
             appendLine("Earlier user: ${turn.user.escapePromptText()}")
-            appendLine("Earlier ${turn.speaker.escapePromptText()}: ${turn.reply.escapePromptText()}")
-            turn.reaction?.let {
-                appendLine("Earlier ${it.speaker.escapePromptText()}: ${it.text.escapePromptText()}")
+            for (line in turn.lines) {
+                appendLine("Earlier ${line.speaker.escapePromptText()}: ${line.text.escapePromptText()}")
             }
         }
         append("Current user: ${user.escapePromptText()}")

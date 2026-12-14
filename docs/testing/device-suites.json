@@ -962,6 +962,14 @@
       "reason": "Deterministic bundled/synthetic regression"
     },
     {
+      "class": "com.cattailsw.nanidroid.ui.GhostChatUiTest",
+      "method": "stageChatSelectsPartnerAndShowsLocalizedUnavailableDialog",
+      "suite": "self-contained",
+      "requiredArguments": [],
+      "prerequisite": "Invocation-owned ghost fixture, stub SHIORI engine and fake unavailable LLM backend",
+      "reason": "Verifies partner selection and the localized unavailable dialog without an installed language model or private fixtures"
+    },
+    {
       "class": "com.cattailsw.nanidroid.ui.GhostImportUiTest",
       "method": "backDuringRunningRequestsCloseButOutsideTapDoesNot",
       "suite": "self-contained",

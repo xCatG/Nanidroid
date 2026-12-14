@@ -17,6 +17,7 @@ import com.google.mlkit.genai.prompt.generateContentRequest
 import com.google.mlkit.genai.prompt.generationConfig
 import com.google.mlkit.genai.prompt.modelConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,12 +68,12 @@ private class MlKitNanoModel(config: GenerationConfig?) : NanoModel {
 
 internal class NanoGhostLlmBackend(
     private val factory: NanoModelFactory = NanoModelFactory(::MlKitNanoModel),
-    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val timeoutMs: Long = 15_000L,
     private val warn: (String) -> Unit = { Log.w("NanoGhostLlmBackend", it) }
 ) : GhostLlmBackend {
-    private val lifetime = SupervisorJob()
-    private val scope = CoroutineScope(lifetime + dispatcher)
+    private var closed = false
+    private var client: Client? = null
     private val mutex = Mutex()
     private val state = MutableStateFlow<NanoDownloadState>(NanoDownloadState.Idle)
     override val downloadState = state.asStateFlow()
@@ -83,16 +84,41 @@ internal class NanoGhostLlmBackend(
     private var downloadJob: Job? = null
     private val label get() = if (usingDefault) "Gemini Nano" else "Gemini Nano Fast"
 
-    init {
-        // Wait for cancellation of all model users before releasing the client.
-        lifetime.invokeOnCompletion {
-            state.value = NanoDownloadState.Idle
-            releaseModel()
+    private inner class Client {
+        val lifetime = SupervisorJob()
+        val scope = CoroutineScope(lifetime + dispatcher)
+        val released = CompletableDeferred<Unit>()
+
+        init {
+            lifetime.invokeOnCompletion {
+                // The download and any generation have both unwound. Only now allow a new client.
+                releaseModel()
+                usingDefault = false
+                downloadJob = null
+                state.value = NanoDownloadState.Idle
+                released.complete(Unit)
+            }
         }
     }
 
+    private suspend fun acquire(): Client? {
+        while (true) {
+            val current = synchronized(this) {
+                if (closed) return null
+                client?.takeUnless { it.released.isCompleted } ?: Client().also { client = it }
+            }
+            if (current.lifetime.isActive) return current
+            current.released.await()
+        }
+    }
+
+    override fun release() {
+        synchronized(this) { client }?.lifetime?.cancel()
+    }
+
     override fun close() {
-        lifetime.cancel()
+        synchronized(this) { closed = true }
+        release()
     }
 
     private fun releaseModel() {
@@ -112,11 +138,11 @@ internal class NanoGhostLlmBackend(
 
     private suspend fun execute(request: GhostLlmRequest?): GhostLlmResult {
         currentCoroutineContext().ensureActive()
-        if (!lifetime.isActive) return GhostLlmResult.Unavailable
-        val call = scope.async {
+        val current = acquire() ?: return GhostLlmResult.Unavailable
+        val call = current.scope.async {
             if (!mutex.tryLock()) return@async GhostLlmResult.Busy()
             try {
-                withTimeoutOrNull(timeoutMs) { useModel(request) } ?: GhostLlmResult.TimedOut()
+                withTimeoutOrNull(timeoutMs) { useModel(request, current.scope) } ?: GhostLlmResult.TimedOut()
             } finally {
                 mutex.unlock()
             }
@@ -124,16 +150,15 @@ internal class NanoGhostLlmBackend(
         return try {
             call.await()
         } catch (cancelled: CancellationException) {
-            // Only close() makes an otherwise active caller lose the backend.
-            if (!currentCoroutineContext().isActive || lifetime.isActive) throw cancelled
+            if (!currentCoroutineContext().isActive || current.lifetime.isActive) throw cancelled
             GhostLlmResult.Unavailable
         } finally {
-            // The backend owns the call so close() can cancel it. Also respect caller cancellation.
+            // The backend owns the call so release() can cancel it. Also respect caller cancellation.
             call.cancel()
         }
     }
 
-    private suspend fun useModel(request: GhostLlmRequest?): GhostLlmResult {
+    private suspend fun useModel(request: GhostLlmRequest?, scope: CoroutineScope): GhostLlmResult {
         var previous = state.value
         if (previous is NanoDownloadState.Downloading && downloadJob?.isActive == true) {
             return GhostLlmResult.Downloading(previous.percent, previous.modelLabel)

@@ -708,6 +708,13 @@ class GhostRuntime(
         }
     }
 
+    /** Read the active ghost on IO while the visitor chooses a speaker, without requesting a reply. */
+    internal suspend fun <T> readChatGhost(sessionId: Long, read: (File) -> T): T? {
+        val root = withContext(scope.coroutineContext.minusKey(Job)) { communicateOwner(sessionId)?.ghostRoot }
+            ?: return null
+        return withContext(ioDispatcher) { read(root) }
+    }
+
     /**
      * Offers chat to SHIORI first. The optional fallback runs on the IO dispatcher as a child
      * of the caller. Superseding the turn cancels only that child, never the caller.
@@ -716,10 +723,18 @@ class GhostRuntime(
         sessionId: Long,
         text: String,
         fallback: (suspend (CommunicateContext) -> CommunicateFallbackReply?)? = null
+    ): CommunicateOutcome = submitCommunicate(sessionId, text, {}, fallback)
+
+    /** The accepted script has the same name substitutions as playback, even when queued. */
+    internal suspend fun submitCommunicate(
+        sessionId: Long,
+        text: String,
+        onShioriReply: (String) -> Unit,
+        fallback: (suspend (CommunicateContext) -> CommunicateFallbackReply?)?
     ): CommunicateOutcome = try {
         withContext(scope.coroutineContext.minusKey(Job)) {
             val session = communicateOwner(sessionId) ?: return@withContext CommunicateOutcome.Rejected
-            if (text.length > MAX_CHAT_LENGTH || text.isBlank() || !ScriptInput.isAllowed(text)) {
+            if (!isValidChatMessage(text)) {
                 return@withContext CommunicateOutcome.Rejected
             }
 
@@ -739,8 +754,9 @@ class GhostRuntime(
                 return@withContext CommunicateOutcome.ShioriFailed
             }
             if (response.reply.status == 200 && !response.reply.value.isNullOrBlank()) {
-                enqueue(session, response)
+                val accepted = enqueue(session, response)
                 publish(session)
+                onShioriReply(checkNotNull(accepted))
                 return@withContext CommunicateOutcome.ShioriHandled
             }
             if (fallback == null) return@withContext CommunicateOutcome.Unhandled
@@ -1527,10 +1543,10 @@ class GhostRuntime(
         settleVisuals(session)
     }
 
-    private fun enqueue(session: Session, response: RequestedReply, clockEventId: String? = null) {
+    private fun enqueue(session: Session, response: RequestedReply, clockEventId: String? = null): String? {
         val reply = response.reply
-        if (reply.status == 200 && !reply.value.isNullOrEmpty()) {
-            val script = ScriptPlayer.substituteNames(
+        val script = if (reply.status == 200 && !reply.value.isNullOrEmpty()) {
+            ScriptPlayer.substituteNames(
                 reply.value,
                 mapOf(
                     "username" to "User",
@@ -1539,10 +1555,13 @@ class GhostRuntime(
                     "keroname" to session.ghost.keroName
                 )
             )
+        } else null
+        if (script != null) {
             session.queue.addLast(QueuedDialogue(script, clockEventId, response.deliveryEpoch))
             if (clockEventId != null && session.pendingInteraction()) session.coalesceClockReplies()
         }
         if (session.player == null) playNext(session)
+        return script
     }
 
     private fun playNext(session: Session) {
@@ -1798,8 +1817,6 @@ class GhostRuntime(
     )
 
     private companion object {
-        const val MAX_CHAT_LENGTH = 500
-
         // Retain the reached FIFO prefix; excess requests cannot trap the UI in an unbounded backlog.
         const val MAX_PENDING_HOST_REQUESTS = 32
         val NATIVE_KINDS = setOf(EngineKind.SATORI, EngineKind.KAWARI, EngineKind.YAYA)

@@ -2,6 +2,11 @@ package com.cattailsw.nanidroid.runtime
 
 import java.io.File
 
+internal const val MAX_CHAT_LENGTH = 500
+
+internal fun isValidChatMessage(text: String) =
+    text.length <= MAX_CHAT_LENGTH && text.isNotBlank() && ScriptInput.isAllowed(text)
+
 /** Snapshot of the ghost that received OnCommunicate, captured on the runtime dispatcher. */
 data class CommunicateContext(
     val sessionId: Long,
