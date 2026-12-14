@@ -128,6 +128,7 @@ object GhostPersonaExtractor {
     ): GhostPersonaProfile {
         val ghostName = descriptorFields["name"]?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackGhostName
         val sakuraName = descriptorFields["sakura.name"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Sakura"
+        val sakuraName2 = DescriptorReader.sakuraName2(descriptorFields).trim().ifEmpty { sakuraName }
         val keroName = descriptorFields["kero.name"]?.trim()?.takeIf { it.isNotEmpty() } ?: "Kero"
         val craftman = (
             descriptorFields["craftmanw"]?.trim()?.takeIf { it.isNotEmpty() }
@@ -144,7 +145,9 @@ object GhostPersonaExtractor {
             val text = decodeDictionaryBytes(bytes)
             val (scripts, isSatori) = extractCandidateScriptsWithKind(fileName, text)
             for (script in scripts) {
-                val beats = parseSakuraScriptToBeats(script, sakuraName, keroName, isSatori = isSatori)
+                val beats = parseSakuraScriptToBeats(
+                    script, sakuraName, keroName, isSatori = isSatori, sakuraName2 = sakuraName2
+                )
                 if (beats.any { it.speaker == "kero" && isCredibleBeat(it, isSatori) }) {
                     hasKero = true
                 }
@@ -577,7 +580,8 @@ object GhostPersonaExtractor {
         script: String,
         sakuraName: String = "",
         keroName: String = "",
-        isSatori: Boolean = false
+        isSatori: Boolean = false,
+        sakuraName2: String = sakuraName
     ): List<DialogueBeat> {
         val beats = mutableListOf<DialogueBeat>()
         var speaker = "sakura"
@@ -664,7 +668,7 @@ object GhostPersonaExtractor {
                 val replaced = when {
                     script.startsWith("%selfname2", i) -> {
                         i += "%selfname2".length
-                        sakuraName
+                        sakuraName2
                     }
                     script.startsWith("%selfname", i) -> {
                         i += "%selfname".length

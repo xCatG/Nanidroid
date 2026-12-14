@@ -116,7 +116,9 @@ class GhostReplyPromptTest {
             val aside = "Companion voice example (style only):\n<voice_examples>\n$reaction\n</voice_examples>"
             assertTrue(prompt.userMessage.contains(aside))
         }
-        checkVoices("Hi ドロイド君! Who are you?", "English", "I'm 郭嘉榆.", "I'm ドロイド君.")
+        for (user in listOf("Hi ドロイド君! Who are you?", "Bonjour, comment ça va ?", "¿Cómo estás, 郭嘉榆?", "123?")) {
+            checkVoices(user, "the visitor's language", "I'm 郭嘉榆.", "I'm ドロイド君.")
+        }
         checkVoices("今日はどんな気分？", "Japanese", "今日は元気？", "ハロー！")
         checkVoices("嗨，今天過得怎麼樣？", "Chinese", "你好，我是郭嘉榆。", "我是ドロイド君。")
     }

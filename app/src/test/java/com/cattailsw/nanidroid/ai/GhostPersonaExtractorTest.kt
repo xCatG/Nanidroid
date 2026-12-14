@@ -34,7 +34,7 @@ class GhostPersonaExtractorTest {
 
     @Test
     fun parseSakuraScriptToBeats_handlesHAndUTagsAndNameMacros() {
-        val raw = "\\h\\s0Welcome, %selfname!\\_w[500]\\c\\u\\s[10]Hi %keroname!\\e"
+        val raw = "\\h\\s0Welcome, %selfname2!\\_w[500]\\c\\u\\s[10]Hi %keroname!\\e"
         val beats = GhostPersonaExtractor.parseSakuraScriptToBeats(
             script = raw,
             sakuraName = "Alice",
@@ -87,6 +87,23 @@ class GhostPersonaExtractorTest {
             undeclaredSjis,
             GhostPersonaExtractor.decodeDictionaryBytes(undeclaredSjis.toByteArray(Charset.forName("windows-31j")))
         )
+    }
+
+    @Test
+    fun extractFromDirectory_expandsBothSakuraNamesWithDescriptorFallbacks() {
+        val master = tempFolder.newFolder("ghost", "master")
+        File(master, "content.txt").writeText("""OnTalk,\0I'm %selfname. Call me %selfname2.\e""")
+        fun checkNames(fields: String, expected: String) {
+            File(master, "descript.txt").writeText(fields)
+            val profile = GhostPersonaExtractor.extractFromDirectory(tempFolder.root)
+            assertEquals(expected, profile.samples.single().beats.single().text)
+        }
+        checkNames("sakura.name,Alice\nsakura.name2,Ally", "I'm Alice. Call me Ally.")
+        checkNames("sakura.name,Alice", "I'm Alice. Call me Alice.")
+        checkNames("sakura.name,Alice\nsakura.name2,   ", "I'm Alice. Call me Alice.")
+        checkNames("sakura.name,   ", "I'm Sakura. Call me Sakura.")
+        checkNames("name,Test", "I'm Sakura. Call me Sakura.")
+        checkNames("sakura.name2,Ally", "I'm Sakura. Call me Ally.")
     }
 
     @Test

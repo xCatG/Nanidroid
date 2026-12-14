@@ -40,10 +40,10 @@ fun GhostPersonaProfile.buildReplyPrompt(
         else -> null
     }
     val duo = allowReaction && hasKero && scope != null && sakuraName != keroName
-    // A cast name can contain kana or Han characters even in an otherwise English line.
+    // Ignore kana or Han in cast names even when the rest of the line has no identifiable language.
     val names = listOf(ghostName, sakuraName, keroName).filter(String::isNotBlank)
     fun languageOf(line: String) = inferLanguage(names.fold(line) { text, name -> text.replace(name, " ") })
-    val language = languageOf(user) ?: inferLanguage(user)
+    val language = languageOf(user)
 
     fun StringBuilder.appendExamples(label: String, role: String, limit: Int) {
         val examples = samples.asSequence().flatMap { it.beats.asSequence() }
@@ -111,18 +111,12 @@ fun GhostPersonaProfile.buildReplyPrompt(
 
 private fun inferLanguage(text: String): String? {
     var hasHan = false
-    var hasLatin = false
     for (codePoint in text.codePoints().iterator()) {
         when (UnicodeScript.of(codePoint)) {
             UnicodeScript.HIRAGANA, UnicodeScript.KATAKANA -> return "Japanese"
             UnicodeScript.HAN -> hasHan = true
-            UnicodeScript.LATIN -> hasLatin = true
             else -> Unit
         }
     }
-    return when {
-        hasHan -> "Chinese"
-        hasLatin -> "English"
-        else -> null
-    }
+    return if (hasHan) "Chinese" else null
 }

@@ -78,7 +78,7 @@ class GhostReplyGenerationTest {
             val instruction = result.prompt.systemInstruction
             assertTrue(instruction.contains("Stay in character as Hana of Test Ghost."))
             assertTrue(instruction.contains("Never break character or claim to be an AI, assistant, or bot."))
-            assertTrue(instruction.contains("Reply ONLY in English."))
+            assertTrue(instruction.contains("Reply ONLY in the visitor's language."))
             assertEquals(prompts.last(), result.prompt)
             assertEquals(copy, result.firstRawReply)
             assertEquals("A: Welcome back.", result.rawReply)
