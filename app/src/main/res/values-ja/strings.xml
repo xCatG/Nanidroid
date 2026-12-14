@@ -1,4 +1,21 @@
 <resources>
+    <string name="stage_chat">話しかける</string>
+    <string name="chat_title">ゴーストとチャット</string>
+    <string name="chat_message">メッセージ</string>
+    <string name="chat_send">送信</string>
+    <string name="chat_hint">ゴーストが返事をしない場合は、この端末上で Gemini Nano が返事を生成します。</string>
+    <string name="chat_too_long">%1$d 文字以内で入力してください。</string>
+    <string name="chat_generating">返事を待っています…</string>
+    <string name="chat_downloading">Gemini Nano をダウンロード中です。完了後にもう一度お試しください。</string>
+    <string name="chat_downloading_percent">Gemini Nano をダウンロード中… %1$d%%</string>
+    <string name="chat_busy">Gemini Nano は使用中です。しばらくしてからもう一度お試しください。</string>
+    <string name="chat_timed_out">返事がタイムアウトしました。もう一度お試しください。</string>
+    <string name="chat_unavailable">ゴーストから返事がありませんでした。この端末では Gemini Nano を利用できません。</string>
+    <string name="chat_failed">返事を取得できませんでした。もう一度お試しください。</string>
+    <string name="input_title">入力</string>
+    <string name="input_cancel">入力をキャンセル</string>
+    <string name="input_ok">入力を確定</string>
+    <string name="input_field">入力欄</string>
     <string name="debug_tools_title">デバッグツール</string>
     <string name="action_close">閉じる</string>
     <string name="stage_ghosts">ゴースト切り替え</string>

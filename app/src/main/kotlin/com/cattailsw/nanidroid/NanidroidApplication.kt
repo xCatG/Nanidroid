@@ -35,7 +35,7 @@ import kotlinx.coroutines.withContext
 
 class NanidroidApplication : Application() {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val ghostLlmBackend: GhostLlmBackend by lazy { NanoGhostLlmBackend() }
+    fun createGhostLlmBackend(): GhostLlmBackend = NanoGhostLlmBackend()
     private val recovered = CompletableDeferred<Unit>()
     private val namespace = GhostStorageNamespace()
     private val logger = Logger.getLogger(NanidroidApplication::class.java.name)

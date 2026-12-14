@@ -26,6 +26,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -35,6 +36,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import android.content.res.Configuration
+import com.cattailsw.nanidroid.R
 import com.cattailsw.nanidroid.runtime.PresentedInput
 import com.cattailsw.nanidroid.runtime.ScriptInput
 
@@ -45,11 +47,14 @@ fun GhostInputDialog(
     onDraftChange: (String) -> Unit,
     onSubmit: (String) -> Unit,
     onCancel: () -> Unit, onBack: () -> Unit = onCancel,
+    title: String = stringResource(R.string.input_title),
+    submitLabel: String? = null,
+    submitEnabled: Boolean = true,
     speakerOptions: (@Composable () -> Unit)? = null
 ) {
     var consumed by remember(input.token) { mutableStateOf(false) }
     fun submit() {
-        if (!consumed && ScriptInput.isAllowed(draft)) {
+        if (!consumed && submitEnabled && ScriptInput.isAllowed(draft)) {
             consumed = true
             onSubmit(draft)
         }
@@ -57,43 +62,50 @@ fun GhostInputDialog(
     fun cancel() {
         if (!consumed) { consumed = true; onCancel() }
     }
+    val cancelDescription = stringResource(R.string.input_cancel)
+    val submitDescription = submitLabel ?: stringResource(R.string.input_ok)
+    val actions: @Composable () -> Unit = {
+        TextButton(
+            onClick = ::cancel,
+            modifier = Modifier.semantics { contentDescription = cancelDescription }
+        ) { Text(stringResource(android.R.string.cancel)) }
+        TextButton(
+            onClick = ::submit,
+            enabled = submitEnabled,
+            modifier = Modifier.semantics { contentDescription = submitDescription }
+        ) { Text(submitLabel ?: stringResource(android.R.string.ok)) }
+    }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Dialog(
         onDismissRequest = { if (!consumed) { consumed = true; onBack() } },
-        properties = DialogProperties(dismissOnClickOutside = false,
-            usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        properties = DialogProperties(
+            dismissOnClickOutside = false,
+            usePlatformDefaultWidth = false, decorFitsSystemWindows = false
+        )
     ) {
-        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
-            contentAlignment = Alignment.Center) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
+            contentAlignment = Alignment.Center
+        ) {
             Surface(
                 modifier = Modifier.fillMaxWidth(0.9f).heightIn(max = maxHeight),
                 shape = MaterialTheme.shapes.extraLarge,
-                color = MaterialTheme.colorScheme.surface,
+                color = MaterialTheme.colorScheme.surface
             ) {
                 if (landscape) {
                     Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        InputField(input, draft, onDraftChange, ::submit, Modifier.weight(1f), speakerOptions)
-                        TextButton(onClick = { cancel() }, modifier = Modifier.semantics {
-                            contentDescription = "Input Cancel"
-                        }) { Text("Cancel") }
-                        TextButton(onClick = { submit() }, modifier = Modifier.semantics {
-                            contentDescription = "Input OK"
-                        }) { Text("OK") }
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                            InputField(input, draft, onDraftChange, ::submit, Modifier.fillMaxWidth(), speakerOptions)
+                        }
+                        actions()
                     }
                 } else {
                     Column(Modifier.padding(16.dp)) {
                         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                            Text("Input", style = MaterialTheme.typography.headlineSmall)
+                            Text(title, style = MaterialTheme.typography.headlineSmall)
                             InputField(input, draft, onDraftChange, ::submit, Modifier.fillMaxWidth(), speakerOptions)
                         }
-                        Row(Modifier.align(Alignment.End)) {
-                            TextButton(onClick = { cancel() }, modifier = Modifier.semantics {
-                                contentDescription = "Input Cancel"
-                            }) { Text("Cancel") }
-                            TextButton(onClick = { submit() }, modifier = Modifier.semantics {
-                                contentDescription = "Input OK"
-                            }) { Text("OK") }
-                        }
+                        Row(Modifier.align(Alignment.End)) { actions() }
                     }
                 }
             }
@@ -107,6 +119,7 @@ private fun InputField(
     onSubmit: () -> Unit, modifier: Modifier, speakerOptions: (@Composable () -> Unit)?
 ) {
     speakerOptions?.invoke()
+    val fieldDescription = stringResource(R.string.input_field)
     val focused = remember(input.token) { java.util.concurrent.atomic.AtomicBoolean(false) }
     OutlinedTextField(
         value = draft,
@@ -115,7 +128,7 @@ private fun InputField(
             if (value.isNotEmpty() || focused.get()) onDraftChange(value)
         },
         modifier = modifier.onFocusChanged { focused.set(it.isFocused) }
-            .semantics { contentDescription = "Input field" }.testTag("ghost-input"),
+            .semantics { contentDescription = fieldDescription }.testTag("ghost-input"),
         singleLine = true,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { onSubmit() }),

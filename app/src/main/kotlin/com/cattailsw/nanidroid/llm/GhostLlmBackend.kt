@@ -34,6 +34,9 @@ interface GhostLlmBackend {
 
     suspend fun generate(request: GhostLlmRequest): GhostLlmResult
 
+    /** Cancel outstanding work and free the client. A later request can acquire a fresh client. */
+    fun release()
+
     /**
      * Cancels outstanding work. Interrupted and future calls return [GhostLlmResult.Unavailable]
      * to active callers. Cancellation of the caller itself still propagates.

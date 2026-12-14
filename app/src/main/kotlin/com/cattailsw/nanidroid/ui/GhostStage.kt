@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cattailsw.nanidroid.R
 import com.cattailsw.nanidroid.ghost.ComposedSurface
 import com.cattailsw.nanidroid.ghost.ShellCatalog
@@ -208,7 +209,8 @@ fun GhostStage(
     versionName: String = "Unknown",
     notices: List<Notice> = emptyList(),
     onClaimHostUiRequest: (Long) -> HostUiCommand? = { null },
-    importForeignBusy: Boolean = false
+    importForeignBusy: Boolean = false,
+    chat: GhostChatController? = null
 ) {
     val view = LocalView.current
     val debugBuild = view.context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
@@ -232,6 +234,8 @@ fun GhostStage(
             is StageState.Ready -> {
                 // Dialogs are intentionally unsaved: consumed actions never replay on recreation.
                 val sessionId = state.dialogueToken?.sessionId
+                val chatState = chat?.state?.collectAsStateWithLifecycle()?.value
+                    ?.takeIf { it.sessionId == sessionId && state.canChat }
                 var showGhosts by remember(sessionId) { mutableStateOf(false) }
                 var showAbout by remember(sessionId) { mutableStateOf(false) }
                 var showDebugTools by remember(sessionId) { mutableStateOf(false) }
@@ -239,7 +243,7 @@ fun GhostStage(
                 val importDialogVisible = importState is ImportState.Running ||
                     importState is ImportState.Completed || importInterrupted
                 val modalVisible = showGhosts || showAbout || showDebugTools || state.switchPrompt != null ||
-                    state.input != null || importDialogVisible
+                    state.input != null || importDialogVisible || chatState?.visible == true
                 LaunchedEffect(state.hostUiRequest?.id, interactionActive, modalVisible) {
                     val request = state.hostUiRequest ?: return@LaunchedEffect
                     if (!interactionActive || modalVisible) return@LaunchedEffect
@@ -307,6 +311,10 @@ fun GhostStage(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (chat != null && chatState != null) StageControlButton(
+                        stringResource(R.string.stage_chat), onClick = chat::open,
+                        modifier = Modifier.testTag("chat-action")
+                    )
                     if (debugBuild) StageControlButton(
                         boundsLabel,
                         onClick = { showTouchBounds = !showTouchBounds },
@@ -472,6 +480,7 @@ fun GhostStage(
                         }
                     )
                 }
+                if (chat != null && chatState?.visible == true) GhostChatDialog(state, chatState, chat)
                 state.input?.let { input ->
                     var draft by rememberSaveable(
                         input.token.sessionId, input.token.dialogueId,

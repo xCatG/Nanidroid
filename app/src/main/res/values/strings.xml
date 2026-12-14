@@ -1,4 +1,21 @@
 <resources>
+    <string name="stage_chat">Chat</string>
+    <string name="chat_title">Chat with ghost</string>
+    <string name="chat_message">Message</string>
+    <string name="chat_send">Send</string>
+    <string name="chat_hint">If the ghost has no reply, Gemini Nano can generate one on this device.</string>
+    <string name="chat_too_long">Keep your message to %1$d characters or fewer.</string>
+    <string name="chat_generating">Waiting for a reply…</string>
+    <string name="chat_downloading">Gemini Nano is downloading. Try again when the download finishes.</string>
+    <string name="chat_downloading_percent">Downloading Gemini Nano… %1$d%%</string>
+    <string name="chat_busy">Gemini Nano is busy. Try again in a moment.</string>
+    <string name="chat_timed_out">The reply took too long. Please try again.</string>
+    <string name="chat_unavailable">The ghost had no reply, and Gemini Nano is unavailable on this device.</string>
+    <string name="chat_failed">Could not get a reply. Please try again.</string>
+    <string name="input_title">Input</string>
+    <string name="input_cancel">Input Cancel</string>
+    <string name="input_ok">Input OK</string>
+    <string name="input_field">Input field</string>
     <string name="debug_tools_title">Debug tools</string>
     <string name="action_close">Close</string>
     <string name="app_name" translatable="false">Nanidroid</string>

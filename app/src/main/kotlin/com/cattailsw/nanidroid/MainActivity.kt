@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
             ): T =
                 StageViewModel(
                     app.runtime, app.importCoordinator, extras.createSavedStateHandle(),
-                    app.importAttemptStore
+                    app.importAttemptStore, app.createGhostLlmBackend()
                 ) as T
         }
     }
@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
             NanidroidTheme {
                 GhostStage(
                     state = state, imageLoader = imageLoader,
+                    chat = viewModel.chat,
                     onClaimHostUiRequest = viewModel::claimHostUiRequest,
                     versionName = installedVersionName,
                     notices = loadedNotices.value,
@@ -139,6 +140,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        viewModel.onHostStop()
         importPicker.onStop(isChangingConfigurations)
         super.onStop()
     }

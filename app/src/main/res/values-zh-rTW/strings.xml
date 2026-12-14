@@ -1,4 +1,21 @@
 <resources>
+    <string name="stage_chat">聊天</string>
+    <string name="chat_title">與角色聊天</string>
+    <string name="chat_message">訊息</string>
+    <string name="chat_send">傳送</string>
+    <string name="chat_hint">如果角色沒有回應，Gemini Nano 會在這台裝置上產生回覆。</string>
+    <string name="chat_too_long">訊息請勿超過 %1$d 個字元。</string>
+    <string name="chat_generating">正在等候回覆…</string>
+    <string name="chat_downloading">正在下載 Gemini Nano。請在下載完成後再試一次。</string>
+    <string name="chat_downloading_percent">正在下載 Gemini Nano… %1$d%%</string>
+    <string name="chat_busy">Gemini Nano 目前忙碌中，請稍後再試。</string>
+    <string name="chat_timed_out">等候回覆逾時，請再試一次。</string>
+    <string name="chat_unavailable">角色沒有回應，這台裝置也無法使用 Gemini Nano。</string>
+    <string name="chat_failed">無法取得回覆，請再試一次。</string>
+    <string name="input_title">輸入</string>
+    <string name="input_cancel">取消輸入</string>
+    <string name="input_ok">確認輸入</string>
+    <string name="input_field">輸入欄位</string>
     <string name="debug_tools_title">開發人員工具</string>
     <string name="action_close">關閉</string>
     <string name="stage_ghosts">切換角色</string>
