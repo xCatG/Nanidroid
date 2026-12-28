@@ -36,6 +36,21 @@ authored sizing.
 The API 37 emulator and Pixel 9 Pro showed the resized portrait and companion
 in the isolated test app. An emulator tap at (835, 2080) opened Nanidroid help.
 
-Pending JY-WAIST-02 delivery, update the recognized size and digest in
-BundledGhostRepository, both archives, and the upgrade path for users who
-already have JY-PACKAGE-01. Recheck customized assets and both device layouts.
+## Waist-up delivery
+
+JY-WAIST-02 ships a 1000 × 1600 portrait displayed at 250 × 400 logical
+units. The production ZIP and paired fixture have SHA-256
+`c9584af8e024022ffd29c71bee2299c8ecc443fa7439eae3c6552d86bf90d39e`.
+The square archive is retained only as a JVM fixture. Repeat the device
+procedure above with baseline `eee98d6f` for the square-to-waist upgrade.
+
+Both API 37 devices upgraded from the square portrait in the isolated app.
+After startup all 11 master files matched the delivery on each device.
+The Pixel retained its sentinel. The emulator opened help at (835, 1800)
+and captured a blink and return to rest. Both screens showed the hands
+and companion. The release app was untouched.
+
+Windows transiently denied fresh-install staging-directory moves in tests.
+A separate Java ZIP extraction probe reproduced six denials in 40 worktree
+moves, all released after 200 ms. Avoid a worktree-local JUnit temp directory.
+The complete unchanged suite with --max-workers=1 --no-watch-fs in the default temp folder passed 602 tests with eight Windows symlink skips. Ktlint and debug assembly succeeded.

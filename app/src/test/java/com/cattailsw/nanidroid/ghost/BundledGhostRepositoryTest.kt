@@ -191,7 +191,7 @@ class BundledGhostRepositoryTest {
             sha256(previousPortrait())
         )
         assertEquals(
-            "830d5bd60bef4385e886bae7f2496a8ba3089de3023ff2b859305fc44000e958",
+            "d75a36222cc16776a5eea909993b509881e6c3e8ccdd2664e409a37877be72fa",
             sha256(File(root, "shell/master/surface0000.png").readBytes())
         )
         assertEquals(
@@ -244,6 +244,49 @@ class BundledGhostRepositoryTest {
             repo.ensureInstalled()
             assertEquals(expected, snapshot(root))
             assertEquals(timestamps, timestamps.keys.associateWith { it.lastModified() })
+        }
+    }
+
+    private fun installSquareShell(directory: File) = BundledGhostRepository(
+        { javaClass.getResourceAsStream("/previous-square.zip")!! }, directory,
+        "f02a6626afa1aaa15e574f13c76b52e39fb0edef444a33cefe1fb172d9b09a73"
+    ).ensureInstalled()
+
+    @Test fun squareShellUpgradesToWaistAndResumesMatchingPartialUpdates() {
+        val fresh = realRepository(temporaryFolder.newFolder()).ensureInstalled()
+        val expected = snapshot(fresh)
+        for (partial in listOf(false, true)) {
+            val directory = temporaryFolder.newFolder()
+            val root = installSquareShell(directory)
+            val repo = realRepository(directory)
+            assertTrue(repo.load(root, "en").hasBundledPortrait)
+            if (partial) {
+                val patch = "shell/master/surface0100.png"
+                File(root, patch).writeBytes(File(fresh, patch).readBytes())
+            }
+            assertEquals(root, repo.ensureInstalled())
+            assertEquals(expected, snapshot(root))
+            assertTrue(repo.load(root, "en").hasBundledPortrait)
+        }
+    }
+
+    @Test fun changedOrMissingSquarePatchPreservesWholeShell() {
+        for (missing in listOf(false, true)) {
+            val directory = temporaryFolder.newFolder()
+            val root = installSquareShell(directory)
+            val patch = File(root, "shell/master/surface0113.png")
+            if (missing) {
+                Files.move(patch.toPath(), File(temporaryFolder.newFolder(), patch.name).toPath())
+            } else {
+                val bytes = patch.readBytes()
+                bytes[0] = (bytes[0] + 1).toByte()
+                patch.writeBytes(bytes)
+            }
+            val before = snapshot(root)
+            val repo = realRepository(directory)
+            repo.ensureInstalled()
+            assertEquals(before, snapshot(root))
+            assertTrue(repo.load(root, "en").hasBundledPortrait)
         }
     }
 
