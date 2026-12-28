@@ -24,3 +24,18 @@ preserved the sentinel. Emulator frames showed speech, a blink and rest.
 A floating overlay obscured part of the Pixel portrait. Visual approval
 of the portrait scale and an unobstructed Pixel check remain open.
 The release installation was untouched.
+
+## Logical portrait sizing
+
+The shipped square portrait occupies 250 × 250 logical units. A recognized
+5:8 replacement fits 250 × 400. Droid remains 235 × 200. Keep the PNG and
+animation offsets at native resolution. The stage maps taps back to source
+pixels. Imported ghosts and unrecognized replacement portraits retain their
+authored sizing.
+
+The API 37 emulator and Pixel 9 Pro showed the resized portrait and companion
+in the isolated test app. An emulator tap at (835, 2080) opened Nanidroid help.
+
+Pending JY-WAIST-02 delivery, update the recognized size and digest in
+BundledGhostRepository, both archives, and the upgrade path for users who
+already have JY-PACKAGE-01. Recheck customized assets and both device layouts.

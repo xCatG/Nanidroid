@@ -58,4 +58,15 @@ object StageGeometry {
         return min(desiredCeiling,
             min(width.toFloat() / (sakuraWidth + keroWidth), height.toFloat() / maxOf(sakuraHeight, keroHeight)))
     }
+
+    data class ArtSize(val width: Int, val height: Int)
+
+    /** Preserve the original portrait slot independently of the shipped PNG resolution. */
+    fun portraitSize(width: Int, height: Int): ArtSize {
+        val scale = minOf(1f, 250f / width, 400f / height)
+        return ArtSize(
+            (width * scale).roundToInt().coerceAtLeast(1),
+            (height * scale).roundToInt().coerceAtLeast(1)
+        )
+    }
 }

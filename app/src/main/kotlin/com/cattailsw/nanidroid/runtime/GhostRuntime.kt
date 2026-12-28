@@ -1706,7 +1706,8 @@ class GhostRuntime(
             else emptyMap(),
             input = if (owns) session.frame.input?.let { PresentedInput(token(it.key), it.boxId) } else null,
             dialogueToken = DialogueToken(session.id, session.dialogueVersion),
-            hostUiRequest = session.hostRequests.firstOrNull()?.request.takeIf { sameActive(session) }
+            hostUiRequest = session.hostRequests.firstOrNull()?.request.takeIf { sameActive(session) },
+            hasBundledPortrait = session.isBundledDefault && session.ghost.hasBundledPortrait
         )
     }
 

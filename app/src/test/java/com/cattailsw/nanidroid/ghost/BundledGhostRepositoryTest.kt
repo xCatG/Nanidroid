@@ -200,6 +200,17 @@ class BundledGhostRepositoryTest {
         )
     }
 
+    @Test fun logicalPortraitSizingRequiresTheShippedImage() {
+        val repo = realRepository(temporaryFolder.newFolder())
+        val root = repo.ensureInstalled()
+        assertTrue(repo.load(root, "en").hasBundledPortrait)
+        val portrait = File(root, "shell/master/surface0000.png")
+        val changed = portrait.readBytes()
+        changed[changed.lastIndex] = (changed.last() + 1).toByte()
+        portrait.writeBytes(changed)
+        assertFalse(repo.load(root, "en").hasBundledPortrait)
+    }
+
     private fun previousPortrait() =
         javaClass.getResourceAsStream("/previous-bundled-surface0000.png")!!.use { it.readBytes() }
 

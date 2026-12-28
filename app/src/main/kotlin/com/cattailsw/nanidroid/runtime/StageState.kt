@@ -19,7 +19,8 @@ sealed interface StageState {
         val choices: Map<Int, List<PresentedChoice>> = emptyMap(),
         val input: PresentedInput? = null,
         val dialogueToken: DialogueToken? = null,
-        val hostUiRequest: HostUiRequest? = null
+        val hostUiRequest: HostUiRequest? = null,
+        val hasBundledPortrait: Boolean = false
     ) : StageState
     data class Error(val message: String) : StageState
     data object Finished : StageState

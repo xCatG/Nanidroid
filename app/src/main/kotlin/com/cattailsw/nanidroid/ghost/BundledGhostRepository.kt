@@ -96,8 +96,16 @@ class BundledGhostRepository(
             content = boundedBytes(contentFile).toString(Charsets.UTF_8),
             shellDirectory = shell,
             sakuraName2 = DescriptorReader.sakuraName2(descriptor),
-            ghostRoot = root
+            ghostRoot = root,
+            hasBundledPortrait = surfaces[0]?.let { isBundledPortrait(shell, it) } == true
         )
+    }
+
+    private fun isBundledPortrait(shell: File, file: File): Boolean = try {
+        ShellFiles.isDirectChild(shell, file) && file.length() == 841482L && hashFile(file) == PORTRAIT_SHA256
+    } catch (failure: IOException) {
+        logger.warning("Cannot identify bundled portrait: ${failure.message}")
+        false
     }
 
     private fun validate(root: File) {
@@ -284,6 +292,7 @@ class BundledGhostRepository(
         const val BUNDLED_SHA256 = "f02a6626afa1aaa15e574f13c76b52e39fb0edef444a33cefe1fb172d9b09a73"
         private const val SHELL = "shell/master/"
         private const val PORTRAIT = "surface0000.png"
+        private const val PORTRAIT_SHA256 = "830d5bd60bef4385e886bae7f2496a8ba3089de3023ff2b859305fc44000e958"
         private const val OLD_PORTRAIT_SHA256 = "5c1c95e3f0c7de16d279c92d8ea5de01e4a80771bb270226588c8d1bd4316c9f"
         private const val CONTENT_LIMIT = 64 * 1024
         private val MANAGED_PATHS = linkedSetOf(

@@ -600,16 +600,21 @@ private fun ReadyStage(
         }
         val balloonReserve = maxOf(with(density) { 96.dp.toPx() }, minimumBalloonReserve)
             .coerceAtMost((heightPx - with(density) { 24.dp.toPx() }).coerceAtLeast(0f))
+        val art = if (state.hasBundledPortrait && sakura.collisionSurfaceId == 0) {
+            StageGeometry.portraitSize(sakura.width, sakura.height)
+        } else {
+            StageGeometry.ArtSize(sakura.width, sakura.height)
+        }
         val scale = StageGeometry.scaleFor(
-            sakura.width, sakura.height, kero.width, kero.height,
+            art.width, art.height, kero.width, kero.height,
             widthPx.roundToInt(), (heightPx - balloonReserve).roundToInt(),
             StageGeometry.logicalArtCeiling(
                 windowConfiguration.screenWidthDp,
                 windowConfiguration.screenHeightDp, density.density
             )
         )
-        val sakuraWidth = with(density) { (sakura.width * scale).toDp() }
-        val sakuraHeight = with(density) { (sakura.height * scale).toDp() }
+        val sakuraWidth = with(density) { (art.width * scale).toDp() }
+        val sakuraHeight = with(density) { (art.height * scale).toDp() }
         val keroWidth = with(density) { (kero.width * scale).toDp() }
         val keroHeight = with(density) { (kero.height * scale).toDp() }
         val balloonHeight = maxHeight - maxOf(sakuraHeight, keroHeight)
@@ -634,7 +639,7 @@ private fun ReadyStage(
             )
         }
 
-        if (kero.height < sakura.height / 2 && minimumBalloonReserve <= with(density) { 96.dp.toPx() }) {
+        if (kero.height < art.height / 2 && minimumBalloonReserve <= with(density) { 96.dp.toPx() }) {
             Balloon(
                 state.sakuraName, state.frame.sakura.text, state.frame.sakura.balloonVisible,
                 state.choices[0].orEmpty(), state.dialogueToken, onChoose, onOpenLink, onInertTap,
