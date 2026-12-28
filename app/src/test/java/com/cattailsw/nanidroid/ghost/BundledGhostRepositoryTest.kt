@@ -2,6 +2,7 @@ package com.cattailsw.nanidroid.ghost
 
 import com.cattailsw.nanidroid.engine.BuiltInShiori
 import com.cattailsw.nanidroid.engine.ShioriEvent
+import com.cattailsw.nanidroid.runtime.SurfaceAnimator
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -75,7 +76,7 @@ class BundledGhostRepositoryTest {
         assertEquals("Nanidroid", english.name)
         assertEquals("郭嘉榆", english.sakuraName)
         assertEquals("ドロイド君", english.keroName)
-        assertEquals(setOf(0, 10), english.surfaces.keys)
+        assertEquals(setOf(0, 10, 100, 101, 102, 110, 111, 112, 113), english.surfaces.keys)
         assertEquals(File(installed, "shell/master"), english.shellDirectory)
         assertEquals(200, BuiltInShiori(english.content).request(ShioriEvent("OnFirstBoot")).status)
         assertEquals(204, BuiltInShiori(english.content).request(ShioriEvent("OnMouseClick")).status)
@@ -178,7 +179,7 @@ class BundledGhostRepositoryTest {
             it.readBytes()
         }
 
-    @Test fun productionAndTestArchiveMatchWithOriginalPngBytesAndPinnedPreviousHashes() {
+    @Test fun productionAndTestArchiveMatchWithNewPortraitAndPinnedPreviousHashes() {
         val bytes = javaClass.getResourceAsStream("/nanidroid.zip")!!.use { it.readBytes() }
         assertArrayEquals(File("src/main/assets/nanidroid.zip").readBytes(), bytes)
         assertEquals(BundledGhostRepository.BUNDLED_SHA256, sha256(bytes))
@@ -187,12 +188,93 @@ class BundledGhostRepositoryTest {
         val root = realRepository(temporaryFolder.newFolder()).ensureInstalled()
         assertEquals(
             "5c1c95e3f0c7de16d279c92d8ea5de01e4a80771bb270226588c8d1bd4316c9f",
+            sha256(previousPortrait())
+        )
+        assertEquals(
+            "830d5bd60bef4385e886bae7f2496a8ba3089de3023ff2b859305fc44000e958",
             sha256(File(root, "shell/master/surface0000.png").readBytes())
         )
         assertEquals(
             "f2358bab6b34ac088ff6db3f73e39b9c7143ad627f7015a6efd49aaae7d56d53",
             sha256(File(root, "shell/master/surface0010.png").readBytes())
         )
+    }
+
+    private fun previousPortrait() =
+        javaClass.getResourceAsStream("/previous-bundled-surface0000.png")!!.use { it.readBytes() }
+
+    private fun installPreviousShell(root: File): File {
+        val shell = File(root, "shell/master")
+        val current = File(temporaryFolder.newFolder(), "master")
+        Files.move(shell.toPath(), current.toPath())
+        shell.mkdir()
+        for (name in listOf("descript.txt", "surface0010.png")) {
+            File(current, name).copyTo(File(shell, name))
+        }
+        File(shell, "surface0000.png").writeBytes(previousPortrait())
+        return current
+    }
+
+    @Test fun previousShellUpgradesToFreshInstallBytesAndResumesMatchingPartialUpdates() {
+        for (partial in listOf(false, true)) {
+            val repo = realRepository(temporaryFolder.newFolder())
+            val root = repo.ensureInstalled()
+            File(root, "ghost/master/en/content.txt").writeText("custom dialogue")
+            File(root, "ghost/master/state.dat").writeText("saved state")
+            val expected = snapshot(root)
+            val current = installPreviousShell(root)
+            val shell = File(root, "shell/master")
+            if (partial) {
+                File(current, "surface0100.png").copyTo(File(shell, "surface0100.png"))
+            }
+            assertEquals(root, repo.ensureInstalled())
+            assertEquals(expected, snapshot(root))
+            val timestamps = shell.listFiles()!!.associateWith { it.lastModified() }
+            repo.ensureInstalled()
+            assertEquals(expected, snapshot(root))
+            assertEquals(timestamps, timestamps.keys.associateWith { it.lastModified() })
+        }
+    }
+
+    @Test fun shellCustomizationPreventsEvenPartialRefresh() {
+        for (name in listOf(
+            "surface0000.png", "surface0010.png", "descript.txt", "surfaces.txt",
+            "surface0101.png", "surface0113.png", "surface0042.png"
+        )) {
+            val repo = realRepository(temporaryFolder.newFolder())
+            val root = repo.ensureInstalled()
+            installPreviousShell(root)
+            File(root, "shell/master/$name").writeText("custom")
+            val before = snapshot(root)
+            repo.ensureInstalled()
+            assertEquals(name, before, snapshot(root))
+        }
+    }
+
+    @Test fun bundledBlinksAndSpeechOverlapWithoutConflictingLayersAndReturnToRest() {
+        val root = realRepository(temporaryFolder.newFolder()).ensureInstalled()
+        val definitions = SurfaceDefinitions.read(File(root, "shell/master/surfaces.txt"))
+        val combinations = mutableSetOf<Pair<Int?, Int?>>()
+        for (choice in 0L..2L) {
+            for (delay in 0..495 step 5) {
+                // Force the one-second blink roll and vary speech onset and mouth track.
+                val animator = SurfaceAnimator(definitions) { bound -> if (bound == 3L) choice else 0L }
+                animator.setSurface(0, 0)
+                var ids = emptyList<Int>()
+                for (time in 5..1950 step 5) {
+                    val talking = if (time in (500 + delay)..1250) setOf(0) else emptySet()
+                    val visual = animator.advanceBy(5, talking)?.getValue(0) ?: continue
+                    assertEquals(0, visual.baseSurfaceId)
+                    ids = visual.layers.map { it.surfaceId }
+                    val eye = ids.firstOrNull { it in 100..102 }
+                    val mouth = ids.firstOrNull { it in 110..113 }
+                    assertEquals(listOfNotNull(eye, mouth), ids)
+                    combinations.add(eye to mouth)
+                }
+                assertTrue("Stuck layers for choice=$choice delay=$delay", ids.isEmpty())
+            }
+        }
+        assertEquals(20, combinations.size)
     }
 
     @Test fun startupLocaleUsesFullScriptAndRegionWithHansPriority() {
