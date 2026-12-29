@@ -6,9 +6,36 @@ class BuiltInShiori private constructor(
     content: String,
     private val bundledMode: Boolean,
     internal val developerCommandsEnabled: Boolean,
-    private val helpPrompt: HelpPrompt? = null
+    private val helpPrompt: HelpPrompt? = null,
+    internal val wardrobe: Wardrobe? = null
 ) : ShioriEngine {
     constructor(content: String) : this(content, false, false)
+
+    class Wardrobe(val scripts: String, saved: String?, private val save: (String) -> Unit) {
+        enum class Outfit(val base: Int, val event: String) {
+            Summer(0, "OnNanidroidWearSummer"),
+            Winter(300, "OnNanidroidWearWinter"),
+            Blazer(400, "OnNanidroidWearBlazer");
+
+            // The archive authors all dialogue against the summer surface numbers.
+            fun surface(id: Int): Int = when {
+                id == 0 -> base
+                base != 0 && id in 201..228 && id != 203 && id != 205 -> base + (id - 200)
+                else -> id
+            }
+        }
+
+        var outfit = Outfit.entries.firstOrNull { it.name == saved } ?: Outfit.Summer
+            private set
+
+        internal fun select(event: String) {
+            val next = Outfit.entries.firstOrNull { it.event == event } ?: return
+            if (outfit != next) {
+                outfit = next
+                save(next.name)
+            }
+        }
+    }
 
     class HelpPrompt(
         val askLabel: String,
@@ -66,6 +93,7 @@ class BuiltInShiori private constructor(
         // The dictionary decides which tap opens help, including in customized installations.
         val opensHelp = event.id == HELP_EVENT ||
             (event.id == "OnMouseClick" && mouseEligible && script == scripts[HELP_EVENT])
+        wardrobe?.select(event.id)
         val value = when {
             helpPrompt != null && opensHelp -> withChoice(script, helpPrompt.askLabel, ASK_HELP_EVENT)
             event.id == "OnGhostChanging" || event.id == "OnGhostChanged" ->
@@ -107,7 +135,11 @@ class BuiltInShiori private constructor(
         fun bundled(
             content: String,
             debugToolsEnabled: Boolean,
-            helpPrompt: HelpPrompt? = null
-        ): BuiltInShiori = BuiltInShiori(content, true, debugToolsEnabled, helpPrompt.takeIf { debugToolsEnabled })
+            helpPrompt: HelpPrompt? = null,
+            wardrobe: Wardrobe? = null
+        ): BuiltInShiori = BuiltInShiori(
+            if (wardrobe == null) content else content + "\n" + wardrobe.scripts,
+            true, debugToolsEnabled, helpPrompt.takeIf { debugToolsEnabled }, wardrobe
+        )
     }
 }

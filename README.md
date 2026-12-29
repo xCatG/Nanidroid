@@ -17,6 +17,14 @@ The dialogue locale is selected at application process startup. Device language
 changes apply to dialogue after restarting the app process. Android dialog labels
 use normal resource selection. Imported ghosts keep their own interactions.
 
+Tap 郭嘉榆 and scroll the balloon to **Outfits** or **Comedy sketches**.
+Outfits remembers the summer uniform, scarf and gloves, or blazer across
+restarts. **Expressions** cycles through 27 faces in the selected outfit.
+The 26 two-speaker sketches and menus are SakuraScript events in
+`ghost/master/{en,ja,zh-TW}/manzai.txt` inside the bundled archive.
+These menus appear only with the complete stock shell and an unmodified
+main dictionary for the current language. Outfit selection is manual.
+
 Existing built-in installs upgrade the original portrait and Droid-kun together
 on startup. Both use four times the original resolution and share the normal
 stage scale. The app checks both images, the shell descriptor and any existing

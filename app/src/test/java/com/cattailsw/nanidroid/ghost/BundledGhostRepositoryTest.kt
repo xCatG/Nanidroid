@@ -19,6 +19,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNoException
 import org.junit.Rule
@@ -76,7 +77,8 @@ class BundledGhostRepositoryTest {
         assertEquals("Nanidroid", english.name)
         assertEquals("郭嘉榆", english.sakuraName)
         assertEquals("ドロイド君", english.keroName)
-        assertEquals(setOf(0, 10, 100, 101, 102, 110, 111, 112, 113), english.surfaces.keys)
+        assertEquals(201, english.surfaces.size)
+        assertTrue(english.surfaces.keys.containsAll(listOf(0, 10, 100, 101, 102, 110, 111, 112, 113, 300, 400)))
         assertEquals(File(installed, "shell/master"), english.shellDirectory)
         assertEquals(200, BuiltInShiori(english.content).request(ShioriEvent("OnFirstBoot")).status)
         assertEquals(204, BuiltInShiori(english.content).request(ShioriEvent("OnMouseClick")).status)
@@ -219,6 +221,108 @@ class BundledGhostRepositoryTest {
         File(shell, "surface0000.png").writeBytes(previousPortrait())
         if (includeCompanion) File(shell, "surface0010.png").writeBytes(previousCompanion())
         return current
+    }
+
+    private fun installWaistShell(root: File, omitted: String? = null): File {
+        val shell = File(root, "shell/master")
+        val current = File(temporaryFolder.newFolder(), "master")
+        Files.move(shell.toPath(), current.toPath())
+        shell.mkdir()
+        for (name in listOf(
+            "descript.txt", "surface0000.png", "surface0010.png", "surface0100.png", "surface0101.png",
+            "surface0102.png", "surface0110.png", "surface0111.png", "surface0112.png", "surface0113.png"
+        )) {
+            if (name != omitted) File(current, name).copyTo(File(shell, name))
+        }
+        val definitions = javaClass.getResourceAsStream("/previous-waist-surfaces.txt")!!.use { it.readBytes() }
+        assertEquals("edd6ea6a3695d35f3f67ce228ce882b54c05a4a3866d918161d8d8d8d44a22ed", sha256(definitions))
+        File(shell, "surfaces.txt").writeBytes(definitions)
+        return current
+    }
+
+    @Test fun interruptedWaistUpgradeAcceptsKnownDefinitionsBeforePortraitWasPublished() {
+        for (oldCompanion in listOf(false, true)) {
+            val repo = realRepository(temporaryFolder.newFolder())
+            val root = repo.ensureInstalled()
+            val expected = snapshot(root)
+            installWaistShell(root)
+            val shell = File(root, "shell/master")
+            File(shell, "surface0000.png").writeBytes(previousPortrait())
+            if (oldCompanion) File(shell, "surface0010.png").writeBytes(previousCompanion())
+            repo.ensureInstalled()
+            assertEquals(expected, snapshot(root))
+        }
+    }
+
+    @Test fun waistUpgradeResumesAfterAdditionsAndOnlyPublishesNewDefinitionsOnCompleteShell() {
+        for (partial in listOf(false, true)) {
+            val repo = realRepository(temporaryFolder.newFolder())
+            val root = repo.ensureInstalled()
+            File(root, "ghost/master/state.dat").writeText("saved state")
+            val expected = snapshot(root)
+            val current = installWaistShell(root)
+            val shell = File(root, "shell/master")
+            if (partial) File(current, "surface0300.png").copyTo(File(shell, "surface0300.png"))
+            assertNull(repo.wardrobeScripts(root, Locale.ENGLISH))
+            repo.ensureInstalled()
+            assertEquals(expected, snapshot(root))
+            assertTrue(repo.wardrobeScripts(root, Locale.ENGLISH)!!.isNotEmpty())
+        }
+    }
+
+    @Test fun missingWaistPatchOrEditedWaistShellBlocksAllShellWrites() {
+        for (name in listOf(null, "surface0113.png", "surfaces.txt", "surface0300.png", "surface0000.pna")) {
+            val repo = realRepository(temporaryFolder.newFolder())
+            val root = repo.ensureInstalled()
+            installWaistShell(root, omitted = if (name == null) "surface0101.png" else null)
+            if (name != null) File(root, "shell/master/$name").writeText("custom")
+            val before = snapshot(root)
+            repo.ensureInstalled()
+            assertEquals(name, before, snapshot(root))
+            assertNull(repo.wardrobeScripts(root, Locale.ENGLISH))
+        }
+    }
+
+    @Test fun optionalScriptsRequireCompleteMatchingShellAndOriginalSelectedDictionary() {
+        val repo = realRepository(temporaryFolder.newFolder())
+        val root = repo.ensureInstalled()
+        val script = File(root, "ghost/master/en/manzai.txt")
+        val shipped = script.readText()
+        Files.move(script.toPath(), File(temporaryFolder.newFolder(), script.name).toPath())
+        assertNull(repo.wardrobeScripts(root, Locale.ENGLISH))
+        repo.ensureInstalled()
+        assertEquals(shipped, repo.wardrobeScripts(root, Locale.ENGLISH))
+        script.writeText("OnCustom,custom dialogue")
+        repo.ensureInstalled()
+        assertEquals("OnCustom,custom dialogue", repo.wardrobeScripts(root, Locale.ENGLISH))
+        File(root, "ghost/master/en/content.txt").writeText("OnCustom,edited menu")
+        assertNull(repo.wardrobeScripts(root, Locale.ENGLISH))
+        val japanese = File(root, "ghost/master/ja/manzai.txt").readText()
+        assertEquals(japanese, repo.wardrobeScripts(root, Locale.FRANCE))
+        val chinese = File(root, "ghost/master/zh-TW/manzai.txt")
+        assertEquals(chinese.readText(), repo.wardrobeScripts(root, Locale.forLanguageTag("zh-Hant")))
+        chinese.writeBytes(ByteArray(64 * 1024 + 1))
+        assertNull(repo.wardrobeScripts(root, Locale.TAIWAN))
+        val layer = File(root, "shell/master/surface0400.png")
+        Files.move(layer.toPath(), File(temporaryFolder.newFolder(), layer.name).toPath())
+        repo.ensureInstalled()
+        assertFalse(layer.exists())
+        assertNull(repo.wardrobeScripts(root, Locale.JAPAN))
+    }
+
+    @Test fun linkedOptionalScriptsAreNeitherReadNorReplaced() {
+        val repo = realRepository(temporaryFolder.newFolder())
+        val root = repo.ensureInstalled()
+        val script = File(root, "ghost/master/en/manzai.txt")
+        val external = temporaryFolder.newFile().apply { writeText("external") }
+        Files.move(script.toPath(), File(temporaryFolder.newFolder(), script.name).toPath())
+        try {
+            Files.createSymbolicLink(script.toPath(), external.toPath())
+        } catch (unavailable: Exception) { assumeNoException("Host cannot create symlinks", unavailable) }
+        repo.ensureInstalled()
+        assertTrue(Files.isSymbolicLink(script.toPath()))
+        assertEquals("external", external.readText())
+        assertNull(repo.wardrobeScripts(root, Locale.ENGLISH))
     }
 
     @Test fun previousShellUpgradesToFreshInstallBytesAndResumesMatchingPartialUpdates() {
@@ -397,11 +501,13 @@ class BundledGhostRepositoryTest {
         val repo = realRepository(temporaryFolder.newFolder())
         val root = repo.ensureInstalled()
         for (locale in listOf("en", "ja", "zh-TW")) {
-            File(root, "ghost/master/$locale/content.txt").delete()
-            File(root, "ghost/master/$locale").delete()
+            Files.move(File(root, "ghost/master/$locale").toPath(), File(temporaryFolder.newFolder(), locale).toPath())
         }
         repo.ensureInstalled()
-        for (locale in listOf("en", "ja", "zh-TW")) assertTrue(File(root, "ghost/master/$locale/content.txt").isFile)
+        for (locale in listOf("en", "ja", "zh-TW")) {
+            assertTrue(File(root, "ghost/master/$locale/content.txt").isFile)
+            assertTrue(File(root, "ghost/master/$locale/manzai.txt").isFile)
+        }
         assertFalse(File(root, "version.txt").exists())
     }
 
@@ -458,7 +564,7 @@ class BundledGhostRepositoryTest {
         assertThrows { realRepository(directory).ensureInstalled() }
         assertEquals("external", external.readText())
         Files.delete(en.toPath())
-        File(root, "ghost/master/en").delete()
+        Files.move(File(root, "ghost/master/en").toPath(), File(temporaryFolder.newFolder(), "en").toPath())
         Files.createSymbolicLink(File(root, "ghost/master/en").toPath(), requireNotNull(external.parentFile).toPath())
         assertThrows { realRepository(directory).ensureInstalled() }
     }

@@ -1,9 +1,13 @@
 package com.cattailsw.nanidroid.runtime
 
-class ScriptPlayer(private val script: String, initialFrame: PlaybackFrame? = null) {
+class ScriptPlayer(
+    private val script: String,
+    initialFrame: PlaybackFrame? = null,
+    private val sakuraSurface: (Int) -> Int = { it }
+) {
     private var cursor = 0
     private var speaker = 0
-    private var sakura = blankSpeaker(initialFrame?.sakura, 0)
+    private var sakura = blankSpeaker(initialFrame?.sakura, sakuraSurface(0))
     private var kero = blankSpeaker(initialFrame?.kero, 10)
     private var elapsed = 0L
     private var waitRemaining = 0L
@@ -164,7 +168,8 @@ class ScriptPlayer(private val script: String, initialFrame: PlaybackFrame? = nu
     }
 
     private fun parseSurface(raw: String, changes: MutableList<SurfaceChange>) {
-        val id = raw.toIntOrNull() ?: return
+        val authored = raw.toIntOrNull() ?: return
+        val id = if (speaker == 0) sakuraSurface(authored) else authored
         if ((if (speaker == 0) sakura else kero).surfaceId == id) return
         update { it.copy(surfaceId = id, visible = id != -1) }
         changes += SurfaceChange(sakura.surfaceId, kero.surfaceId)

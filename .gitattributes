@@ -2,3 +2,4 @@
 app/src/main/jni/** -text
 # Installer recognition fixtures retain the original archived bytes on every host.
 app/src/test/resources/previous-bundled-*-content.txt -text -diff
+app/src/test/resources/previous-waist-surfaces.txt -text -diff

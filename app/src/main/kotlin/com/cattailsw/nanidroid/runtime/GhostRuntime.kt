@@ -115,7 +115,11 @@ class GhostRuntime(
         var playerDeliveryEpoch: Long? = null
         var player: ScriptPlayer? = null
         var playerStartedAt = 0L
-        var frame: PlaybackFrame = EMPTY_FRAME
+        val wardrobe = (engine as? BuiltInShiori)?.wardrobe.takeIf { isBundledDefault }
+        fun restingFrame(): PlaybackFrame = wardrobe?.let {
+            EMPTY_FRAME.copy(sakura = EMPTY_FRAME.sakura.copy(surfaceId = it.outfit.base))
+        } ?: EMPTY_FRAME
+        var frame: PlaybackFrame = restingFrame()
         val pendingClockEvents = mutableSetOf<String>()
         var clockElapsedMs = 0L
         var shell: ShellCatalog? = null
@@ -1538,8 +1542,8 @@ class GhostRuntime(
         session.surfaceEdges.clear()
         session.player = null
         session.playerDeliveryEpoch = null
-        session.frame = EMPTY_FRAME
-        session.animator?.follow(EMPTY_FRAME)
+        session.frame = session.restingFrame()
+        session.animator?.follow(session.frame)
         settleVisuals(session)
     }
 
@@ -1569,7 +1573,9 @@ class GhostRuntime(
         session.player = session.queue.removeFirstOrNull()?.let { queued ->
             session.dialogueVersion++
             session.playerDeliveryEpoch = queued.deliveryEpoch
-            ScriptPlayer(queued.script)
+            val outfit = session.wardrobe?.outfit
+            if (outfit == null) ScriptPlayer(queued.script)
+            else ScriptPlayer(queued.script, sakuraSurface = outfit::surface)
         }
         if (session.player != null) session.playerStartedAt = elapsedRealtime()
         session.player?.advanceBy(0)?.let { acceptPlayback(session, it) }

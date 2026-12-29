@@ -180,106 +180,174 @@ class BundledGhostRepository(
         digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun refreshBundledFiles(root: File) {
-        if (!installedIdentity(root)) return
-        MANAGED_PATHS.forEach { confined(root, it) }
+    private class ShippedFiles {
+        val dictionaries = mutableMapOf<String, ByteArray>()
+        val shell = mutableMapOf<String, ByteArray>()
+    }
+
+    private fun shippedFiles(includeShell: Boolean): ShippedFiles {
         val archive = verifiedArchive()
-        try {
-            refreshShell(root, archive)
-        } catch (failure: Exception) {
-            logger.warning("Skipping shell refresh: ${failure.message}")
-        }
-        val replacement = mutableMapOf<String, ByteArray>()
+        val files = ShippedFiles()
         ZipInputStream(ByteArrayInputStream(archive)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
-                if (entry.name in MANAGED_PATHS) {
-                    require(entry.name !in replacement) { "Duplicate managed dictionary" }
-                    replacement[entry.name] = ShellFiles.readAtMost(
+                if (entry.name in MANAGED_PATHS || entry.name in MANZAI_PATHS) {
+                    require(entry.name !in files.dictionaries) { "Duplicate managed dictionary" }
+                    files.dictionaries[entry.name] = ShellFiles.readAtMost(
                         zip, CONTENT_LIMIT,
                         "Bundled content exceeds 64 KiB"
                     )
+                } else if (includeShell && !entry.isDirectory && entry.name.startsWith(SHELL)) {
+                    val name = entry.name.removePrefix(SHELL)
+                    require(name.isNotBlank() && '/' !in name && '\\' !in name && name !in listOf(".", ".."))
+                    require(name !in files.shell)
+                    files.shell[name] = zip.readBytes()
                 }
                 zip.closeEntry()
             }
         }
-        require(replacement.keys == MANAGED_PATHS) { "Missing managed dictionary" }
-        for (path in MANAGED_PATHS) {
-            val target = confined(root, path)
-            val before = target.takeIf { it.exists() }?.let(::hashFile)
-            val bytes = replacement.getValue(path)
-            val newHash = sha256(bytes)
-            if (before == newHash || (before != null && before != PREVIOUS_HASHES[path])) continue
-            val parent = requireNotNull(target.parentFile)
-            require(parent.isDirectory || parent.mkdirs()) { "Cannot create dictionary parent" }
-            confined(root, path)
-            val temporary = Files.createTempFile(parent.toPath(), ".nanidroid-dictionary-", ".tmp")
+        require(files.dictionaries.keys.containsAll(MANAGED_PATHS)) { "Missing managed dictionary" }
+        return files
+    }
+
+    /** Optional dialogue is only safe when all referenced layers and the stock menu are available. */
+    internal fun wardrobeScripts(root: File, locale: Locale): String? {
+        return try {
+            if (root != File(ghostRoot, GhostLayout.BUNDLED_GHOST_ID) || !installedIdentity(root)) return null
+            val folder = BuiltInDictionaryLocale.bundledFolder(locale)
+            val content = "ghost/master/$folder/content.txt"
+            val scripts = "ghost/master/$folder/manzai.txt"
+            val shipped = shippedFiles(includeShell = true)
+            if (scripts !in shipped.dictionaries || !shipped.shell.keys.containsAll(OUTFIT_BASES)) return null
+            val menu = boundedBytes(confined(root, content))
+            if (!menu.contentEquals(shipped.dictionaries.getValue(content))) return null
+            val shell = requireNotNull(confined(root, SHELL + PORTRAIT).parentFile)
+            val existing = matchingFiles(shell, shipped.shell, emptyMap()) ?: return null
+            if (!existing.containsAll(shipped.shell.keys)) return null
+            boundedBytes(confined(root, scripts)).toString(Charsets.UTF_8).takeIf { it.isNotBlank() }
+        } catch (failure: Exception) {
+            logger.warning("Skipping optional wardrobe dialogue: ${failure.message}")
+            null
+        }
+    }
+
+    private fun refreshBundledFiles(root: File) {
+        if (!installedIdentity(root)) return
+        MANAGED_PATHS.forEach { confined(root, it) }
+        val marker = try {
+            upgradeMarker(root)
+        } catch (failure: Exception) {
+            logger.warning("Skipping shell refresh: ${failure.message}")
+            null
+        }
+        val shipped = shippedFiles(includeShell = marker != null)
+        if (marker != null) {
             try {
-                Files.newOutputStream(temporary).use { it.write(bytes) }
-                check(installedIdentity(root)) { "Bundled identity changed during refresh" }
-                val checked = confined(root, path)
-                val current = checked.takeIf { it.exists() }?.let(::hashFile)
-                if (current != before) continue // A newly customized dictionary remains authoritative.
-                Files.move(
-                    temporary, checked.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            } finally {
-                Files.deleteIfExists(temporary)
+                refreshShell(root, shipped.shell, marker)
+            } catch (failure: Exception) {
+                logger.warning("Skipping shell refresh: ${failure.message}")
+            }
+        }
+        for (path in MANAGED_PATHS) refreshDictionary(root, path, shipped.dictionaries.getValue(path))
+        for (path in MANZAI_PATHS) {
+            val bytes = shipped.dictionaries[path] ?: continue
+            try {
+                refreshDictionary(root, path, bytes)
+            } catch (failure: Exception) {
+                logger.warning("Skipping optional dialogue install: ${failure.message}")
             }
         }
     }
 
-    // Publish the portrait last. Its old hash makes interrupted additions retryable.
-    private fun refreshShell(root: File, archive: ByteArray) {
-        val portrait = confined(root, SHELL + PORTRAIT)
-        if (portrait.length() != 64861L || hashFile(portrait) != OLD_PORTRAIT_SHA256) return
-        val shell = requireNotNull(portrait.parentFile)
-        val shipped = linkedMapOf<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(archive)).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                if (entry.isDirectory || !entry.name.startsWith(SHELL)) continue
-                val name = entry.name.removePrefix(SHELL)
-                require(name.isNotBlank() && '/' !in name && '\\' !in name && name !in listOf(".", ".."))
-                shipped[name] = zip.readBytes()
+    private fun refreshDictionary(root: File, path: String, bytes: ByteArray) {
+        val target = confined(root, path)
+        if (path in MANZAI_PATHS && target.exists()) return
+        val before = target.takeIf { it.exists() }?.let(::hashFile)
+        if (before == sha256(bytes) || (before != null && before != PREVIOUS_HASHES[path])) return
+        val parent = requireNotNull(target.parentFile)
+        require(parent.isDirectory || parent.mkdirs()) { "Cannot create dictionary parent" }
+        confined(root, path)
+        val temporary = Files.createTempFile(parent.toPath(), ".nanidroid-dictionary-", ".tmp")
+        try {
+            Files.newOutputStream(temporary).use { it.write(bytes) }
+            check(installedIdentity(root)) { "Bundled identity changed during refresh" }
+            val checked = confined(root, path)
+            if (before == null) {
+                Files.move(temporary, checked.toPath())
+            } else if (hashFile(checked) == before) {
+                Files.move(
+                    temporary, checked.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
             }
+        } finally {
+            Files.deleteIfExists(temporary)
         }
-        val files = shell.listFiles() ?: return
-        val existing = files.map { it.name }.toSet()
-        if (!existing.containsAll(listOf("descript.txt", COMPANION))) return
-        var replaceCompanion = false
+    }
+
+    // Commit the file that identifies the old release last, so partial additions can resume.
+    private fun upgradeMarker(root: File): String? {
+        val portrait = confined(root, SHELL + PORTRAIT)
+        if (portrait.length() == 64861L && hashFile(portrait) == OLD_PORTRAIT_SHA256) return PORTRAIT
+        val definitions = confined(root, SHELL + DEFINITIONS)
+        if (definitions.length() == 1272L && hashFile(definitions) == WAIST_DEFINITIONS_SHA256) return DEFINITIONS
+        return null
+    }
+
+    /** Returns the installed names only if all existing shell assets are recognized. */
+    private fun matchingFiles(
+        shell: File, shipped: Map<String, ByteArray>, previous: Map<String, String>
+    ): Set<String>? {
+        val files = shell.listFiles() ?: return null
         for (file in files) {
             val name = file.name
-            if (name == PORTRAIT) continue
             val bytes = shipped[name]
             if (bytes == null) {
-                if (name.startsWith("surface", ignoreCase = true) || name.endsWith(".pna", ignoreCase = true)) return
+                if (name.startsWith("surface", ignoreCase = true) || name.endsWith(".pna", ignoreCase = true)) {
+                    return null
+                }
                 continue
             }
-            if (!ShellFiles.isDirectChild(shell, file)) return
+            if (!ShellFiles.isDirectChild(shell, file)) return null
             val digest = hashFile(file)
-            if (digest == sha256(bytes)) continue
-            if (name != COMPANION || digest != OLD_COMPANION_SHA256) return
-            replaceCompanion = true
+            if (digest != previous[name] && digest != sha256(bytes)) return null
         }
+        return files.mapTo(mutableSetOf()) { it.name }
+    }
 
-        val additions = (shipped.keys - existing).sortedBy { it == "surfaces.txt" }
-        val replacements = if (replaceCompanion) listOf(COMPANION, PORTRAIT) else listOf(PORTRAIT)
+    private fun refreshShell(root: File, shipped: Map<String, ByteArray>, marker: String) {
+        val shell = requireNotNull(confined(root, SHELL + marker).parentFile)
+        val previous = if (marker == PORTRAIT) {
+            mapOf(
+                DEFINITIONS to WAIST_DEFINITIONS_SHA256,
+                COMPANION to OLD_COMPANION_SHA256,
+                PORTRAIT to OLD_PORTRAIT_SHA256
+            )
+        } else {
+            mapOf(DEFINITIONS to WAIST_DEFINITIONS_SHA256)
+        }
+        val existing = matchingFiles(shell, shipped, previous) ?: return
+        if (!existing.containsAll(listOf("descript.txt", COMPANION, PORTRAIT))) return
+        // A layer missing from a released shell may be an intentional deletion.
+        if (marker == DEFINITIONS && !existing.containsAll(WAIST_PATCHES)) return
+        val additions = (shipped.keys - existing).sortedBy { it == DEFINITIONS }
+        val replacements = previous.filter { (name, hash) ->
+            name in existing && hashFile(confined(root, SHELL + name)) == hash
+        }
+        if (marker !in replacements) return
         // Finish every write before publishing so a full disk cannot leave mismatched overlays.
         val staged = linkedMapOf<String, java.nio.file.Path>()
         try {
-            for (name in additions + replacements) {
+            for (name in additions + replacements.keys) {
                 val temporary = Files.createTempFile(shell.toPath(), ".nanidroid-shell-", ".tmp")
                 staged[name] = temporary
                 Files.write(temporary, shipped.getValue(name))
             }
             for ((name, temporary) in staged) {
                 val target = confined(root, SHELL + name).toPath()
-                if (!installedIdentity(root)) return
-                if (hashFile(confined(root, SHELL + PORTRAIT)) != OLD_PORTRAIT_SHA256) return
-                if (name == COMPANION && hashFile(target.toFile()) != OLD_COMPANION_SHA256) return
+                if (!installedIdentity(root) || hashFile(confined(root, SHELL + marker)) != previous[marker]) return
                 if (name in replacements) {
+                    if (name != marker && hashFile(target.toFile()) != replacements[name]) return
                     Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                 } else {
                     Files.move(temporary, target)
@@ -292,10 +360,17 @@ class BundledGhostRepository(
 
     companion object {
         private val logger = Logger.getLogger(BundledGhostRepository::class.java.name)
-        const val BUNDLED_SHA256 = "5e86232192ab7f1bc2d349ce38dec215a57815d5768666bf1ea10833fe6ebe97"
+        const val BUNDLED_SHA256 = "f79a8ef553a296d2050724c4c3e27c71042015d53d301248be0b68a5d17b150b"
         private const val SHELL = "shell/master/"
         private const val PORTRAIT = "surface0000.png"
         private const val COMPANION = "surface0010.png"
+        private const val DEFINITIONS = "surfaces.txt"
+        private const val WAIST_DEFINITIONS_SHA256 = "edd6ea6a3695d35f3f67ce228ce882b54c05a4a3866d918161d8d8d8d44a22ed"
+        private val WAIST_PATCHES = listOf(
+            "surface0100.png", "surface0101.png", "surface0102.png",
+            "surface0110.png", "surface0111.png", "surface0112.png", "surface0113.png"
+        )
+        private val OUTFIT_BASES = setOf(PORTRAIT, "surface0300.png", "surface0400.png", DEFINITIONS)
         private const val OLD_COMPANION_SHA256 = "f2358bab6b34ac088ff6db3f73e39b9c7143ad627f7015a6efd49aaae7d56d53"
         private const val OLD_PORTRAIT_SHA256 = "5c1c95e3f0c7de16d279c92d8ea5de01e4a80771bb270226588c8d1bd4316c9f"
         private const val CONTENT_LIMIT = 64 * 1024
@@ -303,6 +378,7 @@ class BundledGhostRepository(
             "ghost/master/en/content.txt",
             "ghost/master/ja/content.txt", "ghost/master/zh-TW/content.txt"
         )
+        private val MANZAI_PATHS = MANAGED_PATHS.map { it.removeSuffix("content.txt") + "manzai.txt" }
         private val ARCHIVE_REQUIRED = setOf(
             "OnFirstBoot", "OnBoot", "OnClose",
             "OnGhostChanging", "OnGhostChanged", "OnMouseClick@r3=0", "OnMouseClick@r3=1",
