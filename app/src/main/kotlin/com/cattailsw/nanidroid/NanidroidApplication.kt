@@ -126,15 +126,26 @@ class NanidroidApplication : Application() {
         GhostRuntime(
             loadGhost = {
                 withContext(Dispatchers.IO) {
-                    bundledGhostRepository.load(bundledInstall.await(), resources.configuration.locales[0])
+                    val root = bundledInstall.await()
+                    val locale = resources.configuration.locales[0]
+                    bundledGhostRepository.load(root, locale).copy(
+                        wardrobeScripts = bundledGhostRepository.wardrobeScripts(root, locale)
+                    )
                 }
             },
             engineFactory = { BuiltInShiori(it.content) },
-            bundledEngineFactory = {
+            bundledEngineFactory = { ghost ->
+                val wardrobe = ghost.wardrobeScripts?.let { scripts ->
+                    val prefs = getSharedPreferences("bundled_outfit", MODE_PRIVATE)
+                    BuiltInShiori.Wardrobe(scripts, prefs.getString("outfit", null)) { outfit ->
+                        prefs.edit().putString("outfit", outfit).apply()
+                    }
+                }
                 BuiltInShiori.bundled(
-                    it.content,
+                    ghost.content,
                     debugToolsEnabled = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0,
-                    helpPrompt = bundledHelpPrompt()
+                    helpPrompt = bundledHelpPrompt(),
+                    wardrobe = wardrobe
                 )
             },
             bootState = bootState,
