@@ -261,7 +261,6 @@ class BundledGhostRepository(
 
     private fun refreshDictionary(root: File, path: String, bytes: ByteArray) {
         val target = confined(root, path)
-        if (path in MANZAI_PATHS && target.exists()) return
         val before = target.takeIf { it.exists() }?.let(::hashFile)
         if (before == sha256(bytes) || (before != null && before != PREVIOUS_HASHES[path])) return
         val parent = requireNotNull(target.parentFile)
@@ -360,7 +359,7 @@ class BundledGhostRepository(
 
     companion object {
         private val logger = Logger.getLogger(BundledGhostRepository::class.java.name)
-        const val BUNDLED_SHA256 = "f79a8ef553a296d2050724c4c3e27c71042015d53d301248be0b68a5d17b150b"
+        const val BUNDLED_SHA256 = "b1d9f1d532be6955bf26ddd64dda29a1d341dead8e7eb18cfed5c4e75941257a"
         private const val SHELL = "shell/master/"
         private const val PORTRAIT = "surface0000.png"
         private const val COMPANION = "surface0010.png"
@@ -388,6 +387,9 @@ class BundledGhostRepository(
             "OnNanidroidOpenAbout", "OnNanidroidOpenDebug"
         )
         private val PREVIOUS_HASHES = mapOf(
+            "ghost/master/en/manzai.txt" to "082496fc6ab70c8306bedbaea6348b93769e2638b18e2af911d1a948712bfc9e",
+            "ghost/master/ja/manzai.txt" to "cd559d07bbf36cce9135300a61f5b9140b3be21a6ac4bb95319e878db4e2065e",
+            "ghost/master/zh-TW/manzai.txt" to "efb0f0e0d1af00470700c7f67e9e02d3099165613d3ebd901ec0d4192323e014",
             "ghost/master/en/content.txt" to "b4621c0532d0027a539aecfadd85448b2167d9671f0f9c78239735b302b67f0c",
             "ghost/master/ja/content.txt" to "3b1fbeee59cb47e1e015fe41535218ec9a778444be2dc98d145b91df85b36002"
         )

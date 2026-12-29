@@ -134,6 +134,9 @@ class GhostRuntime(
 
         fun pendingInteraction(): Boolean = frame.hasInteraction()
 
+        fun busyForIdleTalk(): Boolean = player != null || queue.isNotEmpty() || pendingInteraction() ||
+            fallbackJob != null || hostRequests.isNotEmpty()
+
         fun supersedeCommunication(): Long {
             val version = ++communicateVersion
             val previous = fallbackJob
@@ -1508,12 +1511,15 @@ class GhostRuntime(
         scope.launch {
             try {
                 if (!resumed || !sameActive(session)) return@launch
+                // Only the built-in dictionary uses this flag to count uninterrupted idle seconds.
+                val busy = session.isBundledDefault && session.engine is BuiltInShiori && id == "OnSecondChange" &&
+                    (session.busyForIdleTalk() || (sessionState as? SessionState.Active)?.prompt != null)
                 val reply = request(
                     session,
                     ShioriEvent(
                         id,
                         listOf(
-                            (elapsedRealtime() / 3_600_000).toString(), "0", "0", "1"
+                            (elapsedRealtime() / 3_600_000).toString(), if (busy) "1" else "0", "0", "1"
                         )
                     ),
                     generation, "Timer request failed", reportStale = true

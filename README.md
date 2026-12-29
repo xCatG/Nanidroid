@@ -25,6 +25,12 @@ The 26 two-speaker sketches and menus are SakuraScript events in
 These menus appear only with the complete stock shell and an unmodified
 main dictionary for the current language. Outfit selection is manual.
 
+After 60–120 seconds of idle time, the pair starts a random sketch.
+Dismiss the first-run menu to let them talk. The timer pauses in the
+background and waits while a choice, input prompt or dialogue is active.
+Automatic sketches skip the menu, leave the punchline visible for three
+seconds, then clear both balloons.
+
 Existing built-in installs upgrade the original portrait and Droid-kun together
 on startup. Both use four times the original resolution and share the normal
 stage scale. The app checks both images, the shell descriptor and any existing

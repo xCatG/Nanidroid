@@ -104,6 +104,38 @@ class HostUiRequestTest {
     private fun GhostRuntime.onlyChoice() = ready.choices.values.flatten().single().token
     private fun TestScope.choose(runtime: GhostRuntime) { runtime.choose(runtime.onlyChoice()); runCurrent() }
 
+    @Test fun bundledIdleTalkWaitsForDismissalAndResumedTimeAndDoesNotQueueBehindMenus() = runTest {
+        val fixture = fixture()
+        val scripts = """
+            OnSecondChange@idle,5,5,OnTalk,\_w[3000]\0\c\e
+            OnTalk1,\0\_qFirst\q[More,OnTalk2]\e
+            OnTalk2,\0\_qSecond\q[More,OnTalk1]\e
+        """.trimIndent()
+        val engine = BuiltInShiori.bundled(fixture.base.content + "\n" + scripts, false)
+        val runtime = started(fixture, boot = Boot(), engine = engine)
+        fun advance(ms: Long) { advanceTimeBy(ms); runCurrent() }
+        advance(30_000)
+        val dismiss = runtime.ready.choices.values.flatten().single { it.label == "Dismiss" }
+        runtime.choose(dismiss.token)
+        runCurrent()
+        advance(2_000)
+        runtime.setResumed(false)
+        advance(60_000)
+        assertEquals("", runtime.ready.frame.sakura.text)
+        runtime.setResumed(true)
+        runCurrent()
+        advance(1_000)
+        assertEquals("", runtime.ready.frame.sakura.text)
+        advance(3_000)
+        val first = runtime.ready.frame.sakura.text
+        assertTrue(first in listOf("First", "Second"))
+        assertTrue(runtime.ready.choices.values.flatten().isEmpty())
+        advance(4_000)
+        assertEquals("", runtime.ready.frame.sakura.text)
+        advance(4_000)
+        assertEquals(if (first == "First") "Second" else "First", runtime.ready.frame.sakura.text)
+    }
+
     @Test fun defaultOnSavedSelectionGetsAssistance() = runTest {
         val runtime = started(saved = "nanidroid")
         selectTool(runtime)

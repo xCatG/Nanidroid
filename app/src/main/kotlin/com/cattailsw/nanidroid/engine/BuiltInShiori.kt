@@ -1,6 +1,7 @@
 package com.cattailsw.nanidroid.engine
 
 import com.cattailsw.nanidroid.runtime.SakuraScriptText
+import kotlin.random.Random
 
 class BuiltInShiori private constructor(
     content: String,
@@ -51,8 +52,54 @@ class BuiltInShiori private constructor(
             if (selector != null) variants[selector] = script else put(key, script)
         }
     }
+    private val idleTalk = if (bundledMode && "OnSecondChange" !in scripts) IdleTalk.from(scripts) else null
+
+    /** The ghost supplies the interval, numbered event family, and non-interactive ending. */
+    private class IdleTalk(
+        private val minimum: Int,
+        private val maximum: Int,
+        private val pool: Map<String, String>,
+        private val ending: String
+    ) {
+        private var remaining = 0
+        private var last: String? = null
+
+        fun onEvent(event: ShioriEvent): ShioriReply? {
+            if (event.id in MOUSE_EVENTS || event.id == "OnCommunicate" || event.id in pool) {
+                remaining = 0
+                if (event.id in pool) last = event.id
+            }
+            if (event.id != "OnSecondChange") return null
+            if (event.references.getOrNull(1) != "0") {
+                remaining = 0
+                return ShioriReply(204)
+            }
+            if (remaining == 0) remaining = Random.nextInt(minimum, maximum + 1)
+            if (--remaining > 0) return ShioriReply(204)
+            val next = pool.keys.filter { it != last }.random()
+            last = next
+            return ShioriReply(200, pool.getValue(next) + ending)
+        }
+
+        companion object {
+            fun from(scripts: Map<String, String>): IdleTalk? {
+                val fields = scripts["OnSecondChange@idle"]?.split(',', limit = 4) ?: return null
+                if (fields.size != 4 || fields[2].isBlank() || fields[3].isBlank()) return null
+                val minimum = fields[0].toIntOrNull() ?: return null
+                val maximum = fields[1].toIntOrNull() ?: return null
+                if (minimum < 1 || maximum !in minimum until Int.MAX_VALUE) return null
+                val family = Regex(Regex.escape(fields[2]) + "[0-9]+")
+                val pool = scripts.filterKeys { family.matches(it) }
+                    .mapValues { (_, script) -> script.substringBefore("\\q[").removeSuffix("\\e") }
+                    .filterValues { it.isNotBlank() }
+                return if (pool.size < 2) null else IdleTalk(minimum, maximum, pool, fields[3])
+            }
+        }
+    }
 
     override suspend fun request(event: ShioriEvent): ShioriReply {
+        if (bundledMode && event.id == "OnSecondChange@idle") return ShioriReply(204)
+        idleTalk?.onEvent(event)?.let { return it }
         val prompt = helpPrompt ?: return authoredReply(event)
         if (event.id == ASK_HELP_EVENT) {
             return ShioriReply(200, "\\![open,inputbox,$ASK_HELP_INPUT]\\e")

@@ -19,6 +19,40 @@ class BundledManzaiTest {
         }
     }
 
+    @Test fun idleTalkUsesLocalizedSketchesWithoutChoicesAndResetsToSelectedOutfit() = runBlocking {
+        val tick = ShioriEvent("OnSecondChange", listOf("0", "0"))
+        for (language in listOf("en", "ja", "zh-TW")) {
+            val folder = "ghost/master/$language"
+            val scripts = dictionaries.getValue("$folder/manzai.txt")
+            val wardrobe = BuiltInShiori.Wardrobe(scripts, "Winter") {}
+            val engine = BuiltInShiori.bundled(dictionaries.getValue("$folder/content.txt"), false, wardrobe = wardrobe)
+            val pool = (1..26).map {
+                engine.request(ShioriEvent("OnNanidroidManzai$it")).value!!.substringBefore("\\q[")
+            }
+            var last = pool.last()
+            repeat(10) {
+                repeat(59) { assertEquals(204, engine.request(tick).status) }
+                assertEquals(204, engine.request(ShioriEvent("OnSecondChange", listOf("0", "1"))).status)
+                var script: String? = null
+                for (second in 1..120) {
+                    script = engine.request(tick).value
+                    if (script != null) {
+                        assertTrue(second >= 60)
+                        break
+                    }
+                }
+                val value = requireNotNull(script)
+                val selected = pool.single { value.startsWith(it) }
+                assertTrue(selected != last)
+                last = selected
+                assertTrue("\\q[" !in value)
+                val frame = ScriptPlayer(value, sakuraSurface = wardrobe.outfit::surface).advanceBy(90_000)
+                assertTrue(frame.ended && !frame.sakura.balloonVisible && !frame.kero.balloonVisible)
+                assertEquals(300, frame.sakura.surfaceId)
+            }
+        }
+    }
+
     @Test fun allLocalizedMenusPlayEverySketchAndFaceInEachOutfit() = runBlocking {
         for (language in listOf("en", "ja", "zh-TW")) {
             val folder = "ghost/master/$language"

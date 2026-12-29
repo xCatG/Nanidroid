@@ -283,6 +283,20 @@ class BundledGhostRepositoryTest {
         }
     }
 
+    @Test fun idleUpgradeRefreshesOnlyUneditedSketches() {
+        val repo = realRepository(temporaryFolder.newFolder())
+        val root = repo.ensureInstalled()
+        val paths = listOf("en", "ja", "zh-TW").map { File(root, "ghost/master/$it/manzai.txt") }
+        val originals = paths.associateWith { it.readText() }
+        for ((file, script) in originals) file.writeText(script.substringBefore("OnSecondChange@idle,"))
+        repo.ensureInstalled()
+        assertEquals(originals, paths.associateWith { it.readText() })
+        val edited = paths.associateWith { it.readText().substringBefore("OnSecondChange@idle,") + "; edited" }
+        for ((file, script) in edited) file.writeText(script)
+        repo.ensureInstalled()
+        assertEquals(edited, paths.associateWith { it.readText() })
+    }
+
     @Test fun optionalScriptsRequireCompleteMatchingShellAndOriginalSelectedDictionary() {
         val repo = realRepository(temporaryFolder.newFolder())
         val root = repo.ensureInstalled()

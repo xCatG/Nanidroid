@@ -20,3 +20,18 @@ both turns. Use Expressions to cycle through the faces.
 
 The API 31 emulator covered both outfits, a cold restart and New Look.
 Physical-device checks and automatic weather selection are outside this run.
+
+## Idle conversation
+
+Each localized `manzai.txt` opts into the built-in SHIORI's timer with
+`OnSecondChange@idle,60,120,OnNanidroidManzai,\_w[3000]\0\c\s0\1\c\e`.
+The fields give the minimum and maximum idle seconds, numbered event
+prefix and automatic ending. The ending replaces the first choice and
+everything after it. At least two matching events are required to avoid
+immediate repeats. A regular `OnSecondChange` handler takes precedence.
+This directive belongs to Nanidroid's dictionary format.
+
+Dismiss onboarding, leave the stage visible and wait up to two minutes.
+Check that the sketch ends without choices and the selected uniform stays
+on. Leave a menu open for another two minutes to verify it remains available.
+The virtual-clock test is `HostUiRequestTest.bundledIdleTalkWaitsForDismissalAndResumedTimeAndDoesNotQueueBehindMenus`.
