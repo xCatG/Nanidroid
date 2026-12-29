@@ -7,7 +7,8 @@ retained Satori/Kawari/YAYA engines, supported SakuraScript dialogue and
 interactions, surfaces/animations, and offline About/license notices.
 
 The bundled archive owns the characters' dialogue, tap mapping and menu choices,
-while retaining the original artwork. Tap 郭嘉榆 for an introduction and help with importing,
+with a waist-up portrait that blinks and animates during speech. Tap 郭嘉榆
+for an introduction and help with importing,
 switching, touch and dialogue controls. Tap ドロイド君 for Ghosts, About and licenses,
 and app tools. The first boot explains both roles; later boots give a short
 reminder. Dialogue uses English for `en`, Traditional Chinese for Chinese Hant
@@ -15,6 +16,12 @@ or TW/HK/MO locales, and Japanese otherwise; explicit Hans uses Japanese.
 The dialogue locale is selected at application process startup. Device language
 changes apply to dialogue after restarting the app process. Android dialog labels
 use normal resource selection. Imported ghosts keep their own interactions.
+
+Existing built-in installs upgrade the original portrait and Droid-kun together
+on startup. Both use four times the original resolution and share the normal
+stage scale. The app checks both images, the shell descriptor and any existing
+animation files before writing. A missing companion or conflicting customization
+prevents the shell upgrade. Matching partial updates resume on the next startup.
 
 Existing built-in installs refresh only recognized previous shipped dictionaries
 and add missing English, Japanese and Traditional Chinese tables. Customized

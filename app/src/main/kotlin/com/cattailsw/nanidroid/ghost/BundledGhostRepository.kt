@@ -23,9 +23,9 @@ class BundledGhostRepository(
         val live = File(ghostRoot, GhostLayout.BUNDLED_GHOST_ID)
         if (Files.exists(live.toPath(), NOFOLLOW_LINKS)) {
             try {
-                refreshDictionaries(live)
+                refreshBundledFiles(live)
             } catch (failure: IOException) {
-                logger.warning("Dictionary refresh failed; retaining installed content: ${failure.message}")
+                logger.warning("Bundled refresh failed; retaining installed content: ${failure.message}")
             }
             return live
         }
@@ -145,7 +145,7 @@ class BundledGhostRepository(
         val parts = listOf("") + relative.split('/').filter { it.isNotEmpty() }
         for ((index, part) in parts.withIndex()) {
             if (part.isNotEmpty()) file = File(file, part)
-            require(file.canonicalFile.toPath().startsWith(base)) { "Dictionary path escapes root" }
+            require(file.canonicalFile.toPath().startsWith(base)) { "Bundled path escapes root" }
             if (Files.exists(file.toPath(), NOFOLLOW_LINKS)) {
                 val attributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
                 require(
@@ -153,7 +153,7 @@ class BundledGhostRepository(
                         if (index == parts.lastIndex)
                             attributes.isRegularFile else attributes.isDirectory
                         )
-                ) { "Unsafe dictionary path" }
+                ) { "Unsafe bundled path" }
             }
         }
         return file
@@ -180,11 +180,17 @@ class BundledGhostRepository(
         digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun refreshDictionaries(root: File) {
+    private fun refreshBundledFiles(root: File) {
         if (!installedIdentity(root)) return
         MANAGED_PATHS.forEach { confined(root, it) }
+        val archive = verifiedArchive()
+        try {
+            refreshShell(root, archive)
+        } catch (failure: Exception) {
+            logger.warning("Skipping shell refresh: ${failure.message}")
+        }
         val replacement = mutableMapOf<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(verifiedArchive())).use { zip ->
+        ZipInputStream(ByteArrayInputStream(archive)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 if (entry.name in MANAGED_PATHS) {
@@ -224,9 +230,74 @@ class BundledGhostRepository(
         }
     }
 
+    // Publish the portrait last. Its old hash makes interrupted additions retryable.
+    private fun refreshShell(root: File, archive: ByteArray) {
+        val portrait = confined(root, SHELL + PORTRAIT)
+        if (portrait.length() != 64861L || hashFile(portrait) != OLD_PORTRAIT_SHA256) return
+        val shell = requireNotNull(portrait.parentFile)
+        val shipped = linkedMapOf<String, ByteArray>()
+        ZipInputStream(ByteArrayInputStream(archive)).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.isDirectory || !entry.name.startsWith(SHELL)) continue
+                val name = entry.name.removePrefix(SHELL)
+                require(name.isNotBlank() && '/' !in name && '\\' !in name && name !in listOf(".", ".."))
+                shipped[name] = zip.readBytes()
+            }
+        }
+        val files = shell.listFiles() ?: return
+        val existing = files.map { it.name }.toSet()
+        if (!existing.containsAll(listOf("descript.txt", COMPANION))) return
+        var replaceCompanion = false
+        for (file in files) {
+            val name = file.name
+            if (name == PORTRAIT) continue
+            val bytes = shipped[name]
+            if (bytes == null) {
+                if (name.startsWith("surface", ignoreCase = true) || name.endsWith(".pna", ignoreCase = true)) return
+                continue
+            }
+            if (!ShellFiles.isDirectChild(shell, file)) return
+            val digest = hashFile(file)
+            if (digest == sha256(bytes)) continue
+            if (name != COMPANION || digest != OLD_COMPANION_SHA256) return
+            replaceCompanion = true
+        }
+
+        val additions = (shipped.keys - existing).sortedBy { it == "surfaces.txt" }
+        val replacements = if (replaceCompanion) listOf(COMPANION, PORTRAIT) else listOf(PORTRAIT)
+        // Finish every write before publishing so a full disk cannot leave mismatched overlays.
+        val staged = linkedMapOf<String, java.nio.file.Path>()
+        try {
+            for (name in additions + replacements) {
+                val temporary = Files.createTempFile(shell.toPath(), ".nanidroid-shell-", ".tmp")
+                staged[name] = temporary
+                Files.write(temporary, shipped.getValue(name))
+            }
+            for ((name, temporary) in staged) {
+                val target = confined(root, SHELL + name).toPath()
+                if (!installedIdentity(root)) return
+                if (hashFile(confined(root, SHELL + PORTRAIT)) != OLD_PORTRAIT_SHA256) return
+                if (name == COMPANION && hashFile(target.toFile()) != OLD_COMPANION_SHA256) return
+                if (name in replacements) {
+                    Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } else {
+                    Files.move(temporary, target)
+                }
+            }
+        } finally {
+            staged.values.forEach { Files.deleteIfExists(it) }
+        }
+    }
+
     companion object {
         private val logger = Logger.getLogger(BundledGhostRepository::class.java.name)
-        const val BUNDLED_SHA256 = "7ad4109c5362d3f068b1acf1ab642541b9dd8d2c5d9d95e5e7f2c9bf4eb9f46c"
+        const val BUNDLED_SHA256 = "5e86232192ab7f1bc2d349ce38dec215a57815d5768666bf1ea10833fe6ebe97"
+        private const val SHELL = "shell/master/"
+        private const val PORTRAIT = "surface0000.png"
+        private const val COMPANION = "surface0010.png"
+        private const val OLD_COMPANION_SHA256 = "f2358bab6b34ac088ff6db3f73e39b9c7143ad627f7015a6efd49aaae7d56d53"
+        private const val OLD_PORTRAIT_SHA256 = "5c1c95e3f0c7de16d279c92d8ea5de01e4a80771bb270226588c8d1bd4316c9f"
         private const val CONTENT_LIMIT = 64 * 1024
         private val MANAGED_PATHS = linkedSetOf(
             "ghost/master/en/content.txt",

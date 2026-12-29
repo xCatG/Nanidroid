@@ -65,7 +65,7 @@ class WalkingSkeletonInstrumentationTest {
         scenario.onActivity {
             val p = probe(it)
             assertEquals(1, p.eventCount("OnMouseClick"))
-            assertEquals(listOf("117", "100", "0", "1", "", "0", "touch"), p.mouseClick().first.references)
+            assertEquals(listOf("470", "400", "0", "1", "", "0", "touch"), p.mouseClick().first.references)
             assertEquals(200, p.mouseClick().second)
         }
         await(scenario) { state ->

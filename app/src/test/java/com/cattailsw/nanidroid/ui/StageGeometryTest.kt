@@ -87,4 +87,17 @@ class StageGeometryTest {
         val rectangle = StageGeometry.fittedRectangle(100, 50, 200, 100)
         assertEquals(StageGeometry.Pixel(30, 20), rectangle.toAuthored(100f, 20f, -20, 10))
     }
+
+    @Test fun hdPairSharesOneScaleAndMapsTapsToEachAuthoredCanvas() {
+        val scale = StageGeometry.scaleFor(1000, 1600, 940, 800, 388, 600, 1f)
+        assertEquals(0.2f, scale, 0.0001f)
+        val portrait = StageGeometry.fittedRectangle(1000, 1600, (1000 * scale).toInt(), (1600 * scale).toInt())
+        val droid = StageGeometry.fittedRectangle(940, 800, (940 * scale).toInt(), (800 * scale).toInt())
+        assertEquals(388f, portrait.width + droid.width, 0f)
+        assertEquals(portrait.height, droid.height * 2, 0f)
+        assertEquals(StageGeometry.Pixel(500, 800), portrait.toAuthored(100f, 160f, 0, 0))
+        assertEquals(StageGeometry.Pixel(470, 400), droid.toAuthored(94f, 80f, 0, 0))
+        assertNull(portrait.toAuthored(200f, 100f, 0, 0))
+        assertNull(droid.toAuthored(188f, 80f, 0, 0))
+    }
 }
