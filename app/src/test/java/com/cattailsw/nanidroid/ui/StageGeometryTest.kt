@@ -100,4 +100,10 @@ class StageGeometryTest {
         assertNull(portrait.toAuthored(200f, 100f, 0, 0))
         assertNull(droid.toAuthored(188f, 80f, 0, 0))
     }
+
+    @Test fun scaledPatchSharesItsLastPixelBoundaryWithTheBody() {
+        assertEquals(2, StageGeometry.scaledExtent(0, 4, 0.5f))
+        assertEquals(1, StageGeometry.scaledExtent(1, 3, 0.5f))
+        assertEquals(0, StageGeometry.scaledExtent(1, 1, 0.5f))
+    }
 }
