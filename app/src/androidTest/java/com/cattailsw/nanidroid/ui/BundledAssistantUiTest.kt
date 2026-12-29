@@ -511,7 +511,9 @@ class BundledAssistantUiTest {
         for (y in 0 until pixels.height) {
             for (x in 0 until pixels.width) {
                 val pixel = pixels[x, y]
-                if (pixel.red > 0.95f && pixel.blue > 0.95f && pixel.green < 0.05f) count++
+                // The debug stroke is opaque. Filtering a transparent sprite edge can
+                // yield magenta RGB after unpremultiplication even at alpha 1/255.
+                if (pixel.alpha > 0.95f && pixel.red > 0.95f && pixel.blue > 0.95f && pixel.green < 0.05f) count++
             }
         }
         return count
