@@ -9,13 +9,26 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-data class ComposedSurface(val image: ImageBitmap, val originX: Int, val originY: Int)
+data class ComposedSurface(
+    val image: ImageBitmap,
+    val originX: Int,
+    val originY: Int,
+    val overlay: Overlay? = null
+) {
+    /** Position relative to the base bitmap, independent of the authored origin. */
+    data class Overlay(val image: ImageBitmap, val x: Int, val y: Int)
+}
 
 object SurfaceComposer {
     private data class Part(val image: ImageBitmap, val method: String, val x: Int, val y: Int)
 
-    suspend fun composeBase(catalog: ShellCatalog, surfaceId: Int, loader: SurfaceImageLoader,
-        numberedBase: ImageBitmap? = null): ComposedSurface? {
+    suspend fun composeBase(
+        catalog: ShellCatalog,
+        surfaceId: Int,
+        loader: SurfaceImageLoader,
+        numberedBase: ImageBitmap? = null,
+        shareOverlay: Boolean = false
+    ): ComposedSurface? {
         suspend fun loadElement(element: SurfaceElement): ImageBitmap? =
             withContext(Dispatchers.IO) { ShellFiles.resolve(catalog.shellDirectory, element.fileName) }
                 ?.let { load(loader, it) }
@@ -42,6 +55,21 @@ object SurfaceComposer {
             if (!validBounds(part.image.width.toLong(), part.image.height.toLong())) return null
             return ComposedSurface(part.image, part.x, part.y)
         }
+        // Many expression entries reuse one body with a small face patch. Keep their
+        // decoded bitmaps shared when the patch leaves the base bounds unchanged.
+        if (shareOverlay && parts.size == 2 && parts[1].method == "overlay") {
+            val (base, patch) = parts
+            val dx = patch.x.toLong() - base.x
+            val dy = patch.y.toLong() - base.y
+            if (dx >= 0 && dy >= 0 && dx + patch.image.width <= base.image.width &&
+                dy + patch.image.height <= base.image.height &&
+                validBounds(base.image.width.toLong(), base.image.height.toLong())
+            ) {
+                return ComposedSurface(
+                    base.image, base.x, base.y, ComposedSurface.Overlay(patch.image, dx.toInt(), dy.toInt())
+                )
+            }
+        }
         return withContext(Dispatchers.Default) {
             val left = parts.minOf { it.x.toLong() }
             val top = parts.minOf { it.y.toLong() }
@@ -53,17 +81,22 @@ object SurfaceComposer {
             val pixels = IntArray(w * h)
             for (part in parts) {
                 val source = IntArray(part.image.width * part.image.height)
-                part.image.asAndroidBitmap().getPixels(source, 0, part.image.width, 0, 0,
-                    part.image.width, part.image.height)
-                for (y in 0 until part.image.height) for (x in 0 until part.image.width) {
-                    val dst = ((part.y.toLong() - top + y) * w + part.x - left + x).toInt()
-                    val src = source[y * part.image.width + x]
-                    pixels[dst] = if (part.method == "interpolate") sourceOver(src, pixels[dst])
-                    else sourceOver(pixels[dst], src)
+                part.image.asAndroidBitmap().getPixels(
+                    source, 0, part.image.width, 0, 0, part.image.width, part.image.height
+                )
+                for (y in 0 until part.image.height) {
+                    for (x in 0 until part.image.width) {
+                        val dst = ((part.y.toLong() - top + y) * w + part.x - left + x).toInt()
+                        val src = source[y * part.image.width + x]
+                        pixels[dst] = if (part.method == "interpolate") sourceOver(src, pixels[dst])
+                        else sourceOver(pixels[dst], src)
+                    }
                 }
             }
-            ComposedSurface(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888).asImageBitmap(),
-                left.toInt(), top.toInt())
+            ComposedSurface(
+                Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888).asImageBitmap(),
+                left.toInt(), top.toInt()
+            )
         }
     }
 

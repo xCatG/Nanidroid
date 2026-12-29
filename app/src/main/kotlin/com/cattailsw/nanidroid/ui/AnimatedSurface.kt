@@ -29,16 +29,25 @@ internal data class AnimatedSurface(
             val geometry = MoveGeometryResolver.resolve(logicalId, visual, bounds, fallbackId)
                 ?: return null
             val base = images.getValue(geometry.coordinates.displayedBaseId)
-            val parts = mutableListOf(Part(base.image, base.originX, base.originY, BlendMode.SrcOver))
+            val parts = mutableListOf<Part>()
+            fun append(image: ComposedSurface, x: Int, y: Int, behind: Boolean = false) {
+                val blend = if (behind) BlendMode.DstOver else BlendMode.SrcOver
+                val body = Part(image.image, x, y, blend)
+                // Drawing behind the destination puts the first part closest to it.
+                if (!behind) parts += body
+                image.overlay?.let { parts += Part(it.image, x + it.x, y + it.y, blend) }
+                if (behind) parts += body
+            }
+            append(base, base.originX, base.originY)
             geometry.layers.forEach { layer ->
-                parts += Part(images.getValue(layer.surfaceId).image, layer.x, layer.y,
-                    if (layer.method == "interpolate") BlendMode.DstOver else BlendMode.SrcOver)
+                append(images.getValue(layer.surfaceId), layer.x, layer.y, layer.method == "interpolate")
             }
             return AnimatedSurface(parts, geometry.coordinates)
         }
 
         fun imageBounds(images: Map<Int, ComposedSurface>): Map<Int, SurfaceImageBounds> =
-            images.mapValues { (_, image) -> SurfaceImageBounds(image.originX, image.originY,
-                image.image.width, image.image.height) }
+            images.mapValues { (_, image) ->
+                SurfaceImageBounds(image.originX, image.originY, image.image.width, image.image.height)
+            }
     }
 }

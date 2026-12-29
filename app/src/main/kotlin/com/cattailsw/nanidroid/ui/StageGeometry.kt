@@ -58,4 +58,8 @@ object StageGeometry {
         return min(desiredCeiling,
             min(width.toFloat() / (sakuraWidth + keroWidth), height.toFloat() / maxOf(sakuraHeight, keroHeight)))
     }
+
+    /** Round both edges on the same grid so a flush patch cannot overrun the body. */
+    internal fun scaledExtent(start: Int, length: Int, scale: Float): Int =
+        ((start + length) * scale).roundToInt() - (start * scale).roundToInt()
 }

@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
@@ -515,7 +516,7 @@ private suspend fun loadSurfaces(
         try {
             val elements = definitions?.definition(id)?.elements.orEmpty()
             if (shellCatalog != null && elements.any { it.id == 0 }) {
-                images[id] = SurfaceComposer.composeBase(shellCatalog, id, loader)
+                images[id] = SurfaceComposer.composeBase(shellCatalog, id, loader, shareOverlay = true)
                     ?: ComposedSurface(loader.load(file), 0, 0)
             } else {
                 val numbered = loader.load(file)
@@ -534,7 +535,7 @@ private suspend fun loadSurfaces(
         for (id in shellCatalog.definitions.ids()) {
             val elements = definitions?.definition(id)?.elements.orEmpty()
             if (elements.isEmpty() || id in images) continue
-            SurfaceComposer.composeBase(shellCatalog, id, loader)?.let { images[id] = it }
+            SurfaceComposer.composeBase(shellCatalog, id, loader, shareOverlay = true)?.let { images[id] = it }
         }
     }
     return images
@@ -808,25 +809,29 @@ private fun CharacterSurface(
             }
     ) {
         if (rectangle.width > 0f && rectangle.height > 0f) {
-            drawContext.canvas.saveLayer(Rect(0f, 0f, size.width, size.height), layerPaint)
+            // Only interpolation needs an isolated destination behind the character.
+            val isolate = surface.parts.any { it.blendMode == BlendMode.DstOver }
+            if (isolate) drawContext.canvas.saveLayer(Rect(0f, 0f, size.width, size.height), layerPaint)
             val scaleX = rectangle.width / surface.width
             val scaleY = rectangle.height / surface.height
             surface.parts.forEach { part ->
+                val x = part.x - surface.originX
+                val y = part.y - surface.originY
+                val width = StageGeometry.scaledExtent(x, part.image.width, scaleX)
+                val height = StageGeometry.scaledExtent(y, part.image.height, scaleY)
+                if (width == 0 || height == 0) return@forEach
                 drawImage(
                     image = part.image,
                     srcSize = IntSize(part.image.width, part.image.height),
                     dstOffset = IntOffset(
-                        (rectangle.left + (part.x - surface.originX) * scaleX).roundToInt(),
-                        (rectangle.top + (part.y - surface.originY) * scaleY).roundToInt()
+                        (rectangle.left + x * scaleX).roundToInt(),
+                        (rectangle.top + y * scaleY).roundToInt()
                     ),
-                    dstSize = IntSize(
-                        (part.image.width * scaleX).roundToInt(),
-                        (part.image.height * scaleY).roundToInt()
-                    ),
+                    dstSize = IntSize(width, height),
                     blendMode = part.blendMode
                 )
             }
-            drawContext.canvas.restore()
+            if (isolate) drawContext.canvas.restore()
             if (showTouchBounds) {
                 collisionTextPaint.textSize = 12.dp.toPx()
                 val visibleCollisions = collisions.mapNotNull { collision ->
