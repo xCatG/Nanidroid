@@ -39,3 +39,6 @@ Both characters and their menus were visible and responded to taps.
 
 On the Pixel 9 Pro (API 37), all three baseline hashes and all 11 upgraded
 file hashes matched. The sentinel survived the upgrade in the isolated app.
+The unlocked Pixel showed both characters on a common baseline. Tapping
+Droid-kun opened App tools and tapping the portrait opened the introduction
+menu. The center of the HD companion maps to native coordinates (470, 400).
