@@ -102,11 +102,7 @@ class BundledGhostRepository(
     }
 
     private fun isBundledPortrait(shell: File, file: File): Boolean = try {
-        ShellFiles.isDirectChild(shell, file) && when (file.length()) {
-            993994L -> hashFile(file) == PORTRAIT_SHA256
-            SQUARE_BYTES -> hashFile(file) == SQUARE_HASHES.getValue(PORTRAIT)
-            else -> false
-        }
+        ShellFiles.isDirectChild(shell, file) && file.length() == 993994L && hashFile(file) == PORTRAIT_SHA256
     } catch (failure: IOException) {
         logger.warning("Cannot identify bundled portrait: ${failure.message}")
         false
@@ -245,12 +241,7 @@ class BundledGhostRepository(
     // Publish the portrait last. Its old hash makes interrupted additions retryable.
     private fun refreshShell(root: File, archive: ByteArray) {
         val portrait = confined(root, SHELL + PORTRAIT)
-        val before = when (portrait.length()) {
-            64861L -> OLD_PORTRAIT_SHA256
-            SQUARE_BYTES -> SQUARE_HASHES.getValue(PORTRAIT)
-            else -> return
-        }
-        if (hashFile(portrait) != before) return
+        if (portrait.length() != 64861L || hashFile(portrait) != OLD_PORTRAIT_SHA256) return
         val shell = requireNotNull(portrait.parentFile)
         val shipped = linkedMapOf<String, ByteArray>()
         ZipInputStream(ByteArrayInputStream(archive)).use { zip ->
@@ -265,9 +256,6 @@ class BundledGhostRepository(
         val files = shell.listFiles() ?: return
         val existing = files.map { it.name }.toSet()
         if (!existing.containsAll(listOf("descript.txt", "surface0010.png"))) return
-        // A missing square-shell layer may be an intentional deletion.
-        if (before != OLD_PORTRAIT_SHA256 && !existing.containsAll(shipped.keys)) return
-        val replacements = mutableMapOf(PORTRAIT to before)
         for (file in files) {
             val name = file.name
             if (name == PORTRAIT) continue
@@ -277,17 +265,14 @@ class BundledGhostRepository(
                 continue
             }
             if (!ShellFiles.isDirectChild(shell, file)) return
-            val digest = hashFile(file)
-            if (digest == sha256(bytes)) continue
-            if (digest != SQUARE_HASHES[name]) return
-            replacements[name] = digest
+            if (hashFile(file) != sha256(bytes)) return
         }
 
-        val changes = (shipped.keys - existing) + replacements.keys
+        val additions = (shipped.keys - existing).sortedBy { it == "surfaces.txt" }
         // Finish every write before publishing so a full disk cannot leave mismatched overlays.
         val staged = linkedMapOf<String, java.nio.file.Path>()
         try {
-            for (name in (changes - PORTRAIT).sortedBy { it == "surfaces.txt" } + PORTRAIT) {
+            for (name in additions + PORTRAIT) {
                 val temporary = Files.createTempFile(shell.toPath(), ".nanidroid-shell-", ".tmp")
                 staged[name] = temporary
                 Files.write(temporary, shipped.getValue(name))
@@ -295,10 +280,8 @@ class BundledGhostRepository(
             for ((name, temporary) in staged) {
                 val target = confined(root, SHELL + name).toPath()
                 if (!installedIdentity(root)) return
-                if (hashFile(confined(root, SHELL + PORTRAIT)) != before) return
-                val expected = replacements[name]
-                if (expected != null) {
-                    if (hashFile(target.toFile()) != expected) return
+                if (hashFile(confined(root, SHELL + PORTRAIT)) != OLD_PORTRAIT_SHA256) return
+                if (name == PORTRAIT) {
                     Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                 } else {
                     Files.move(temporary, target)
@@ -315,18 +298,6 @@ class BundledGhostRepository(
         private const val SHELL = "shell/master/"
         private const val PORTRAIT = "surface0000.png"
         private const val PORTRAIT_SHA256 = "d75a36222cc16776a5eea909993b509881e6c3e8ccdd2664e409a37877be72fa"
-        private const val SQUARE_BYTES = 841482L
-        private val SQUARE_HASHES = mapOf(
-            "surface0000.png" to "830d5bd60bef4385e886bae7f2496a8ba3089de3023ff2b859305fc44000e958",
-            "surface0100.png" to "c46131e2295016aff9d56a877c62c5080c072e595b681b6ee2ca9620bf731dee",
-            "surface0101.png" to "18c1bf9040bb62ad4cbe6875e53f1665ad97003162df51b418fd83701a2c381f",
-            "surface0102.png" to "6dac28884da1cdbff0696d1ce6a4415908bff25c308bc303d406aab2e8e1005c",
-            "surface0110.png" to "a80a484fec5d8e283265d83ec6c4c12a3a62aeb9be97e731af9d82c2183c2dfb",
-            "surface0111.png" to "f97f8f60509db2a679c2d7e62daac548435641edb8fcb409f099236ad5b77c68",
-            "surface0112.png" to "aa0e4bde10e717bf85ea9f1d64ff8f391d4bf06e4f86599b8b917bd31d347e49",
-            "surface0113.png" to "8e9fb4ce28c4cb5bec63012cab338d375140309328428fead108e2d8a1b5719a",
-            "surfaces.txt" to "9b5241e75e098925c4e1d30935f4a4b806f39ba28553736d36150f94c2363815"
-        )
         private const val OLD_PORTRAIT_SHA256 = "5c1c95e3f0c7de16d279c92d8ea5de01e4a80771bb270226588c8d1bd4316c9f"
         private const val CONTENT_LIMIT = 64 * 1024
         private val MANAGED_PATHS = linkedSetOf(

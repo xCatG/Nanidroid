@@ -17,7 +17,7 @@ The dialogue locale is selected at application process startup. Device language
 changes apply to dialogue after restarting the app process. Android dialog labels
 use normal resource selection. Imported ghosts keep their own interactions.
 
-Existing built-in installs upgrade the original or square portrait on startup. The app
+Existing built-in installs upgrade the original portrait on startup. The app
 checks the old portrait, unchanged companion and shell descriptor, and any existing
 animation files before writing. Custom shells are left in place. Matching partial
 updates can resume on the next startup.

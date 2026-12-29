@@ -89,21 +89,20 @@ class StageGeometryTest {
     }
 
     @Test fun portraitFitsOriginalLogicalBoxWithoutStretchingOrUpscaling() {
-        assertEquals(StageGeometry.ArtSize(250, 250), StageGeometry.portraitSize(1254, 1254))
         assertEquals(StageGeometry.ArtSize(250, 400), StageGeometry.portraitSize(1000, 1600))
         assertEquals(StageGeometry.ArtSize(200, 400), StageGeometry.portraitSize(800, 1600))
         assertEquals(StageGeometry.ArtSize(120, 180), StageGeometry.portraitSize(120, 180))
     }
 
     @Test fun portraitSharesStageWithDroidAndStillMapsTapsToHdPixels() {
-        val size = StageGeometry.portraitSize(1254, 1254)
+        val size = StageGeometry.portraitSize(1000, 1600)
         val scale = StageGeometry.scaleFor(size.width, size.height, 235, 200, 388, 600, 1f)
         assertEquals(0.8f, scale, 0.0001f)
         assertEquals(188f, 235 * scale, 0.001f)
         val rectangle = StageGeometry.fittedRectangle(
-            1254, 1254, (size.width * scale).toInt(), (size.height * scale).toInt()
+            1000, 1600, (size.width * scale).toInt(), (size.height * scale).toInt()
         )
-        assertEquals(StageGeometry.Pixel(627, 627), rectangle.toAuthored(100f, 100f, 0, 0))
+        assertEquals(StageGeometry.Pixel(500, 800), rectangle.toAuthored(100f, 160f, 0, 0))
         assertNull(rectangle.toAuthored(200f, 100f, 0, 0))
     }
 }
