@@ -2,9 +2,10 @@
 
 The production and test archives pair JY-WAIST-02 with JY-DROID-HD-01.
 Both have SHA-256
-`2522c8703a118c573a52c6800da017cfb57c18bcb62654c74ef7875ab5b460bd`.
-Only surface0010.png changed from the waist-up delivery. Both canvases
-are four times the published dimensions. The ordinary stage scale applies
+`5e86232192ab7f1bc2d349ce38dec215a57815d5768666bf1ea10833fe6ebe97`.
+The 254,583-byte archive uses a 64-color indexed PNG for surface0000.png.
+The companion and seven animation patches retain their original HD bytes.
+Both canvases are four times the published dimensions. The stage scale applies
 to 1000 × 1600 and 940 × 800 together. Taps map to each native canvas.
 
 ## Local checks
@@ -32,7 +33,14 @@ data. Launch it and compare all 11 shell files with the new ZIP by SHA-256.
 Confirm the sentinel remains. Tap Droid-kun for App tools and the portrait
 for the introduction menu.
 
-On the API 37 emulator all three original and 11 upgraded hashes matched.
+The final indexed PNG was checked in a fresh isolated app on the Pixel 9 Pro.
+The installed portrait matched the ZIP and the production debug APK. The
+wallpaper showed through the transparent background. Speech, a full blink
+and return to rest, and the portrait tap menu were visible. On API 31,
+the companion tap, menu and release-policy bounds tests passed.
+
+The following API 37 upgrade observations used the full-color portrait before
+palette reduction. On the emulator all three original and 11 upgraded hashes matched.
 The sentinel survived. A System UI timeout during the package update
 cleared after selecting Wait. A second launch retained the upgraded files.
 Both characters and their menus were visible and responded to taps.

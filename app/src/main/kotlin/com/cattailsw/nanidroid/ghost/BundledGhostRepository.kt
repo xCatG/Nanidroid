@@ -292,7 +292,7 @@ class BundledGhostRepository(
 
     companion object {
         private val logger = Logger.getLogger(BundledGhostRepository::class.java.name)
-        const val BUNDLED_SHA256 = "2522c8703a118c573a52c6800da017cfb57c18bcb62654c74ef7875ab5b460bd"
+        const val BUNDLED_SHA256 = "5e86232192ab7f1bc2d349ce38dec215a57815d5768666bf1ea10833fe6ebe97"
         private const val SHELL = "shell/master/"
         private const val PORTRAIT = "surface0000.png"
         private const val COMPANION = "surface0010.png"

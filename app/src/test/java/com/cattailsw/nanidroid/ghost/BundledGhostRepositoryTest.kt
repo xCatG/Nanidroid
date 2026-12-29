@@ -191,7 +191,7 @@ class BundledGhostRepositoryTest {
             sha256(previousPortrait())
         )
         assertEquals(
-            "d75a36222cc16776a5eea909993b509881e6c3e8ccdd2664e409a37877be72fa",
+            "b802497edbb1bfaeb3b4eec4fbc28db9efad29dfb09b3587fd1db83929d1bbc1",
             sha256(File(root, "shell/master/surface0000.png").readBytes())
         )
         assertEquals(
