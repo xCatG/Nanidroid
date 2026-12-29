@@ -88,21 +88,16 @@ class StageGeometryTest {
         assertEquals(StageGeometry.Pixel(30, 20), rectangle.toAuthored(100f, 20f, -20, 10))
     }
 
-    @Test fun portraitFitsOriginalLogicalBoxWithoutStretchingOrUpscaling() {
-        assertEquals(StageGeometry.ArtSize(250, 400), StageGeometry.portraitSize(1000, 1600))
-        assertEquals(StageGeometry.ArtSize(200, 400), StageGeometry.portraitSize(800, 1600))
-        assertEquals(StageGeometry.ArtSize(120, 180), StageGeometry.portraitSize(120, 180))
-    }
-
-    @Test fun portraitSharesStageWithDroidAndStillMapsTapsToHdPixels() {
-        val size = StageGeometry.portraitSize(1000, 1600)
-        val scale = StageGeometry.scaleFor(size.width, size.height, 235, 200, 388, 600, 1f)
-        assertEquals(0.8f, scale, 0.0001f)
-        assertEquals(188f, 235 * scale, 0.001f)
-        val rectangle = StageGeometry.fittedRectangle(
-            1000, 1600, (size.width * scale).toInt(), (size.height * scale).toInt()
-        )
-        assertEquals(StageGeometry.Pixel(500, 800), rectangle.toAuthored(100f, 160f, 0, 0))
-        assertNull(rectangle.toAuthored(200f, 100f, 0, 0))
+    @Test fun hdPairSharesOneScaleAndMapsTapsToEachAuthoredCanvas() {
+        val scale = StageGeometry.scaleFor(1000, 1600, 940, 800, 388, 600, 1f)
+        assertEquals(0.2f, scale, 0.0001f)
+        val portrait = StageGeometry.fittedRectangle(1000, 1600, (1000 * scale).toInt(), (1600 * scale).toInt())
+        val droid = StageGeometry.fittedRectangle(940, 800, (940 * scale).toInt(), (800 * scale).toInt())
+        assertEquals(388f, portrait.width + droid.width, 0f)
+        assertEquals(portrait.height, droid.height * 2, 0f)
+        assertEquals(StageGeometry.Pixel(500, 800), portrait.toAuthored(100f, 160f, 0, 0))
+        assertEquals(StageGeometry.Pixel(470, 400), droid.toAuthored(94f, 80f, 0, 0))
+        assertNull(portrait.toAuthored(200f, 100f, 0, 0))
+        assertNull(droid.toAuthored(188f, 80f, 0, 0))
     }
 }

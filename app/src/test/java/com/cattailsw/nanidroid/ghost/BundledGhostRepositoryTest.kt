@@ -179,7 +179,7 @@ class BundledGhostRepositoryTest {
             it.readBytes()
         }
 
-    @Test fun productionAndTestArchiveMatchWithNewPortraitAndPinnedPreviousHashes() {
+    @Test fun productionAndTestArchiveMatchWithHdPairAndPinnedPreviousHashes() {
         val bytes = javaClass.getResourceAsStream("/nanidroid.zip")!!.use { it.readBytes() }
         assertArrayEquals(File("src/main/assets/nanidroid.zip").readBytes(), bytes)
         assertEquals(BundledGhostRepository.BUNDLED_SHA256, sha256(bytes))
@@ -196,38 +196,33 @@ class BundledGhostRepositoryTest {
         )
         assertEquals(
             "f2358bab6b34ac088ff6db3f73e39b9c7143ad627f7015a6efd49aaae7d56d53",
+            sha256(previousCompanion())
+        )
+        assertEquals(
+            "cb1a1a596ad31e8b8e579aaea3520ebd4013bc730be185bb4b310570d1e6b95e",
             sha256(File(root, "shell/master/surface0010.png").readBytes())
         )
-    }
-
-    @Test fun logicalPortraitSizingRequiresTheShippedImage() {
-        val repo = realRepository(temporaryFolder.newFolder())
-        val root = repo.ensureInstalled()
-        assertTrue(repo.load(root, "en").hasBundledPortrait)
-        val portrait = File(root, "shell/master/surface0000.png")
-        val changed = portrait.readBytes()
-        changed[changed.lastIndex] = (changed.last() + 1).toByte()
-        portrait.writeBytes(changed)
-        assertFalse(repo.load(root, "en").hasBundledPortrait)
     }
 
     private fun previousPortrait() =
         javaClass.getResourceAsStream("/previous-bundled-surface0000.png")!!.use { it.readBytes() }
 
-    private fun installPreviousShell(root: File): File {
+    private fun previousCompanion() =
+        javaClass.getResourceAsStream("/previous-bundled-surface0010.png")!!.use { it.readBytes() }
+
+    private fun installPreviousShell(root: File, includeCompanion: Boolean = true): File {
         val shell = File(root, "shell/master")
         val current = File(temporaryFolder.newFolder(), "master")
         Files.move(shell.toPath(), current.toPath())
         shell.mkdir()
-        for (name in listOf("descript.txt", "surface0010.png")) {
-            File(current, name).copyTo(File(shell, name))
-        }
+        File(current, "descript.txt").copyTo(File(shell, "descript.txt"))
         File(shell, "surface0000.png").writeBytes(previousPortrait())
+        if (includeCompanion) File(shell, "surface0010.png").writeBytes(previousCompanion())
         return current
     }
 
     @Test fun previousShellUpgradesToFreshInstallBytesAndResumesMatchingPartialUpdates() {
-        for (partial in listOf(false, true)) {
+        for (partial in listOf(null, "surface0100.png", "surface0010.png")) {
             val repo = realRepository(temporaryFolder.newFolder())
             val root = repo.ensureInstalled()
             File(root, "ghost/master/en/content.txt").writeText("custom dialogue")
@@ -235,16 +230,30 @@ class BundledGhostRepositoryTest {
             val expected = snapshot(root)
             val current = installPreviousShell(root)
             val shell = File(root, "shell/master")
-            if (partial) {
-                File(current, "surface0100.png").copyTo(File(shell, "surface0100.png"))
+            if (partial == "surface0010.png") {
+                // Simulate interruption after all additions and the companion, before the portrait.
+                current.listFiles()!!.filter { it.name != "surface0000.png" }.forEach {
+                    it.copyTo(File(shell, it.name), overwrite = true)
+                }
+            } else if (partial != null) {
+                File(current, partial).copyTo(File(shell, partial))
             }
             assertEquals(root, repo.ensureInstalled())
-            assertEquals(expected, snapshot(root))
+            assertEquals(partial, expected, snapshot(root))
             val timestamps = shell.listFiles()!!.associateWith { it.lastModified() }
             repo.ensureInstalled()
             assertEquals(expected, snapshot(root))
             assertEquals(timestamps, timestamps.keys.associateWith { it.lastModified() })
         }
+    }
+
+    @Test fun missingCompanionPreservesPreviousShellWithoutAddingAnimationFiles() {
+        val repo = realRepository(temporaryFolder.newFolder())
+        val root = repo.ensureInstalled()
+        installPreviousShell(root, includeCompanion = false)
+        val before = snapshot(root)
+        repo.ensureInstalled()
+        assertEquals(before, snapshot(root))
     }
 
     @Test fun shellCustomizationPreventsEvenPartialRefresh() {

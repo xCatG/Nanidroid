@@ -1,37 +1,41 @@
-# Built-in shell upgrade verification
+# Built-in HD shell upgrade verification
 
-JY-WAIST-02 replaces the original portrait and adds three blink overlays,
-four speech overlays and surfaces.txt. The paired production and test ZIPs
-have SHA-256
-`c9584af8e024022ffd29c71bee2299c8ecc443fa7439eae3c6552d86bf90d39e`.
-
-The 1000 × 1600 portrait occupies 250 × 400 logical units alongside the
-235 × 200 companion. Animation offsets and taps use native pixels.
-Imported ghosts and unrecognized portraits retain their authored sizing.
+The production and test archives pair JY-WAIST-02 with JY-DROID-HD-01.
+Both have SHA-256
+`2522c8703a118c573a52c6800da017cfb57c18bcb62654c74ef7875ab5b460bd`.
+Only surface0010.png changed from the waist-up delivery. Both canvases
+are four times the published dimensions. The ordinary stage scale applies
+to 1000 × 1600 and 940 × 800 together. Taps map to each native canvas.
 
 ## Local checks
 
 Run `./gradlew.bat --offline testDebugUnitTest ktlintCheck assembleDebug --max-workers=1 --no-watch-fs`.
-The repository tests reconstruct the original installation using
-`previous-bundled-surface0000.png`. They exercise upgrades, partial copies,
-custom dialogue and state, seven shell conflicts, idempotence and 300
-animation timings. The geometry tests check the waist-up portrait's scale
-and tap coordinates.
+The original PNG fixtures come from the published archive at `bdcc783a`.
+The migration writes missing animation files first, then replaces the
+original companion, then the portrait. Each replacement is atomic. The
+original portrait hash makes a partial update retryable, including a stop
+between the companion and portrait replacements. Unknown companion bytes
+or a missing companion stop the update before any shell files are written.
 
-Windows has intermittently denied fresh-install staging directory moves.
-A separate Java ZIP extraction probe reproduced six denials in 40 worktree
-moves, all released after 200 ms. Use the default JUnit temporary directory.
+Tests cover the original pair, interrupted upgrades, seven customization
+conflicts, a missing companion, idempotence, saved state, tap coordinates
+and 300 animation timings. Windows ran 599 tests successfully and skipped
+eight symlink tests. Formatting and debug assembly succeeded.
 
 ## Device replay
 
-Use the same isolated debug application ID and debug signing identity for
-both builds. Install and launch the baseline at `bdcc783a`, confirm the old
-portrait hash, then add a sentinel alongside the portrait in the test app.
-Upgrade with `adb install -r`, launch and wait for startup to finish.
-Compare the 11 files in `files/ghost/nanidroid/shell/master` with the ZIP
-and check the sentinel. Do not clear storage.
+Build `bdcc783a` and the PR with the same isolated debug application ID
+and signing identity. Launch the baseline, verify all three original files
+in `files/ghost/nanidroid/shell/master` and add a sentinel in that directory.
+Use `adb install -r` to install the PR over the baseline without clearing
+data. Launch it and compare all 11 shell files with the new ZIP by SHA-256.
+Confirm the sentinel remains. Tap Droid-kun for App tools and the portrait
+for the introduction menu.
 
-Earlier API 37 emulator and Pixel 9 Pro checks of the waist-up artwork
-showed the hands and companion. The emulator opened help at (835, 1800)
-and captured a blink and return to rest. These checks covered rendering.
-The direct upgrade from the original portrait is covered by JVM tests.
+On the API 37 emulator all three original and 11 upgraded hashes matched.
+The sentinel survived. A System UI timeout during the package update
+cleared after selecting Wait. A second launch retained the upgraded files.
+Both characters and their menus were visible and responded to taps.
+
+On the Pixel 9 Pro (API 37), all three baseline hashes and all 11 upgraded
+file hashes matched. The sentinel survived the upgrade in the isolated app.

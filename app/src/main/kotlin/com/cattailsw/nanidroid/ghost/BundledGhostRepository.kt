@@ -96,16 +96,8 @@ class BundledGhostRepository(
             content = boundedBytes(contentFile).toString(Charsets.UTF_8),
             shellDirectory = shell,
             sakuraName2 = DescriptorReader.sakuraName2(descriptor),
-            ghostRoot = root,
-            hasBundledPortrait = surfaces[0]?.let { isBundledPortrait(shell, it) } == true
+            ghostRoot = root
         )
-    }
-
-    private fun isBundledPortrait(shell: File, file: File): Boolean = try {
-        ShellFiles.isDirectChild(shell, file) && file.length() == 993994L && hashFile(file) == PORTRAIT_SHA256
-    } catch (failure: IOException) {
-        logger.warning("Cannot identify bundled portrait: ${failure.message}")
-        false
     }
 
     private fun validate(root: File) {
@@ -255,7 +247,8 @@ class BundledGhostRepository(
         }
         val files = shell.listFiles() ?: return
         val existing = files.map { it.name }.toSet()
-        if (!existing.containsAll(listOf("descript.txt", "surface0010.png"))) return
+        if (!existing.containsAll(listOf("descript.txt", COMPANION))) return
+        var replaceCompanion = false
         for (file in files) {
             val name = file.name
             if (name == PORTRAIT) continue
@@ -265,14 +258,18 @@ class BundledGhostRepository(
                 continue
             }
             if (!ShellFiles.isDirectChild(shell, file)) return
-            if (hashFile(file) != sha256(bytes)) return
+            val digest = hashFile(file)
+            if (digest == sha256(bytes)) continue
+            if (name != COMPANION || digest != OLD_COMPANION_SHA256) return
+            replaceCompanion = true
         }
 
         val additions = (shipped.keys - existing).sortedBy { it == "surfaces.txt" }
+        val replacements = if (replaceCompanion) listOf(COMPANION, PORTRAIT) else listOf(PORTRAIT)
         // Finish every write before publishing so a full disk cannot leave mismatched overlays.
         val staged = linkedMapOf<String, java.nio.file.Path>()
         try {
-            for (name in additions + PORTRAIT) {
+            for (name in additions + replacements) {
                 val temporary = Files.createTempFile(shell.toPath(), ".nanidroid-shell-", ".tmp")
                 staged[name] = temporary
                 Files.write(temporary, shipped.getValue(name))
@@ -281,7 +278,8 @@ class BundledGhostRepository(
                 val target = confined(root, SHELL + name).toPath()
                 if (!installedIdentity(root)) return
                 if (hashFile(confined(root, SHELL + PORTRAIT)) != OLD_PORTRAIT_SHA256) return
-                if (name == PORTRAIT) {
+                if (name == COMPANION && hashFile(target.toFile()) != OLD_COMPANION_SHA256) return
+                if (name in replacements) {
                     Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                 } else {
                     Files.move(temporary, target)
@@ -294,10 +292,11 @@ class BundledGhostRepository(
 
     companion object {
         private val logger = Logger.getLogger(BundledGhostRepository::class.java.name)
-        const val BUNDLED_SHA256 = "c9584af8e024022ffd29c71bee2299c8ecc443fa7439eae3c6552d86bf90d39e"
+        const val BUNDLED_SHA256 = "2522c8703a118c573a52c6800da017cfb57c18bcb62654c74ef7875ab5b460bd"
         private const val SHELL = "shell/master/"
         private const val PORTRAIT = "surface0000.png"
-        private const val PORTRAIT_SHA256 = "d75a36222cc16776a5eea909993b509881e6c3e8ccdd2664e409a37877be72fa"
+        private const val COMPANION = "surface0010.png"
+        private const val OLD_COMPANION_SHA256 = "f2358bab6b34ac088ff6db3f73e39b9c7143ad627f7015a6efd49aaae7d56d53"
         private const val OLD_PORTRAIT_SHA256 = "5c1c95e3f0c7de16d279c92d8ea5de01e4a80771bb270226588c8d1bd4316c9f"
         private const val CONTENT_LIMIT = 64 * 1024
         private val MANAGED_PATHS = linkedSetOf(

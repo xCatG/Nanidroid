@@ -17,10 +17,11 @@ The dialogue locale is selected at application process startup. Device language
 changes apply to dialogue after restarting the app process. Android dialog labels
 use normal resource selection. Imported ghosts keep their own interactions.
 
-Existing built-in installs upgrade the original portrait on startup. The app
-checks the old portrait, unchanged companion and shell descriptor, and any existing
-animation files before writing. Custom shells are left in place. Matching partial
-updates can resume on the next startup.
+Existing built-in installs upgrade the original portrait and Droid-kun together
+on startup. Both use four times the original resolution and share the normal
+stage scale. The app checks both images, the shell descriptor and any existing
+animation files before writing. A missing companion or conflicting customization
+prevents the shell upgrade. Matching partial updates resume on the next startup.
 
 Existing built-in installs refresh only recognized previous shipped dictionaries
 and add missing English, Japanese and Traditional Chinese tables. Customized
